@@ -223,11 +223,8 @@ at your option. See `Cargo.toml` (`license = "MIT OR Apache-2.0"`).
 
 ### Disclaimer
 
-This is an independent interoperability project and is not affiliated with or
-endorsed by HP Inc. or Validity Sensors / Synaptics. The driver implements a
-reverse-engineered protocol for hardware you own; vendor patches and assets
-must be obtained legally from the hardware vendor. The software is provided
-"as is", without warranty of any kind.
+This is an independent open-source hardware interoperability project and is not affiliated with, endorsed by, or supported by HP Inc., Validity Sensors, or Synaptics. This driver implements a reverse-engineered protocol solely to enable compatibility with hardware you own. Proprietary firmware patches and vendor assets are not distributed in this repository and must be legally obtained by the user directly from the hardware vendor's official packages. This software is provided "as is", without warranty of any kind.
+
 
 ---
 
@@ -450,9 +447,4 @@ root-сессию и проверяйте настройку командами 
 
 ### Отказ от ответственности
 
-Это независимый проект для совместимости оборудования; он не аффилирован с
-HP Inc. или Validity Sensors / Synaptics и не одобрен ими. Драйвер реализует
-обратно разработанный протокол для принадлежащего вам оборудования;
-проприетарные патчи и ассеты необходимо легально получать у производителя
-оборудования. Программное обеспечение предоставляется «как есть», без
-каких-либо гарантий.
+Это независимый проект с открытым исходным кодом, созданный для обеспечения совместимости оборудования. Он не связан с компаниями HP Inc., Validity Sensors или Synaptics и не одобрен ими. Драйвер реализует протокол обмена, восстановленный методом обратной разработки (реверс-инжиниринга) для работы с вашим собственным устройством; необходимые проприетарные патчи и прошивки не включены в репозиторий и должны быть самостоятельно получены пользователем из официальных пакетов производителя. Программное обеспечение предоставляется «как есть» (AS IS), без каких-либо гарантий.
