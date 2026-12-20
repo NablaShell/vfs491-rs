@@ -1,0 +1,50 @@
+# Rust build artifacts
+/target/
+
+# Proprietary vendor artifacts — never commit
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.rpm
+*.bin
+*.pgm
+*.img
+*.so
+*.so.*
+SP84530/
+vcsFPService
+validity-sensor
+libvfsFprintWrapper.so
+HPUsbVFS*.img
+
+# Local hardware traces / notes
+*.pcap
+*.usbmon
+*.log
+/hw-notes/
+/dump/
+*.dump
+
+# Extracted vendor assets and key material — never commit
+/assets/
+patch1*
+patch2*
+client_key*
+client_cert*
+spi*.bin
+trace*
+capture_*
+gss_pubkey*
+*.key
+*.pem
+*.der
+*.raw
+scripts/__pycache__/
+__pycache__/
+*.pyc
+
+# Local reverse-engineering notes and editor/agent metadata
+/re_docs/
+/.serena/
+.DS_Store

@@ -1,0 +1,30 @@
+[Unit]
+Description=Validity VFS491 fingerprint daemon (libfprint virtual_image bridge)
+Documentation=https://fprint.freedesktop.org/
+After=local-fs.target systemd-udevd.service
+Before=fprintd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/vfs491-rs daemon --assets-dir /var/lib/vfs491-rs/assets --socket /run/vfs491-rs/virtual-image.sock --timeout 60
+Restart=on-failure
+RestartSec=3
+
+# USB access to 138a:003d and access to fprintd's virtual_image socket.
+# /run/vfs491-rs is created by the fprintd drop-in (RuntimeDirectory=).
+DeviceAllow=char-usb_device rw
+StateDirectory=vfs491-rs
+StateDirectoryMode=0700
+
+# Hardening (root is required on this device unless a udev rule grants access).
+ProtectSystem=strict
+ProtectHome=read-only
+ReadOnlyPaths=/var/lib/vfs491-rs
+PrivateTmp=true
+PrivateDevices=false
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX AF_LOCAL AF_NETLINK
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+[package]
+name = "vfs491-rs"
+version = "0.1.0"
+edition = "2021"
+description = "User-space driver for Validity Sensors VFS491 (138a:003d)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+aes = "0.8"
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+md-5 = "0.10"
+rand = "0.8"
+rsa = "0.9"
+rusb = "0.9.4"
+sha1 = "0.10"
