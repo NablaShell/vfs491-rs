@@ -1,6 +1,6 @@
 [package]
 name = "vfs491-rs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "User-space driver for Validity Sensors VFS491 (138a:003d)"
 license = "MIT OR Apache-2.0"

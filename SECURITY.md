@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` | Yes |
+| `0.1.1` | Yes |
 
 ## Security Architecture & Threat Model
 
