@@ -11,6 +11,9 @@ pkgbase = vfs491-rs
 	depends = glibc
 	depends = gcc-libs
 	depends = libusb
+	depends = python
+	optdepends = rpm-tools: extract assets from HP RPM packages
+	optdepends = cpio: extract assets from HP RPM packages
 	source = git+https://github.com/NablaShell/vfs491-rs.git#tag=v0.1.0
 	sha256sums = SKIP
 

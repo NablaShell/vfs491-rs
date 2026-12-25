@@ -1,25 +1,4 @@
 #!/usr/bin/env python3
-"""Extract external VFS491 protocol assets from a local vendor package.
-
-The script never embeds or commits proprietary blobs. It accepts:
-  * a raw ELF `validity-sensor` binary,
-  * an extracted directory containing `usr/sbin/validity-sensor`,
-  * an HP SoftPaq tar archive (`sp84530.tar`, direct files or nested RPM), or
-  * an RPM package (`Validity-Sensor-Setup*.rpm`).
-
-Outputs by default (into ~/.local/share/vfs491-rs/assets/):
-  * patch1.bin  -- 693-byte DownloadPatch wire image (06 02 00 00 01 + 688 B)
-  * patch2.bin  -- 1525-byte DownloadPatch wire image (06 02 00 00 01 + 1520 B)
-
-Optional:
-  * --capture-configs: dump static `flcn_print*` / `flcn_cale*` rodata blobs
-    into `<out>/capture/`.
-  * --pubkey-list: dump `gSSPubKeyList` into `<out>/gss_pubkey.bin`.
-
-No third-party Python modules are required. RPM extraction uses the system
-`rpm2cpio` and `cpio` tools when an RPM needs to be unpacked.
-"""
-
 from __future__ import annotations
 
 import argparse

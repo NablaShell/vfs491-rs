@@ -20,7 +20,6 @@ StateDirectoryMode=0700
 ProtectSystem=strict
 ProtectHome=yes
 ReadOnlyPaths=/var/lib/vfs491-rs
-ReadWritePaths=/var/lib/fprint
 PrivateTmp=true
 PrivateDevices=false
 NoNewPrivileges=true

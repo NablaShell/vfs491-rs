@@ -52,7 +52,7 @@ daemon and connects the sensor to the standard Linux fingerprint stack
   permissions.
 - **Systemd sandboxing:** `contrib/vfs491-rs.service` runs the daemon with
   `ProtectSystem=strict`, `ProtectHome=yes`,
-  `ReadOnlyPaths=/var/lib/vfs491-rs`, `ReadWritePaths=/var/lib/fprint`,
+  `ReadOnlyPaths=/var/lib/vfs491-rs`,
   `StateDirectoryMode=0700`, `PrivateTmp=true`, `NoNewPrivileges=true` and a
   system-call filter. `contrib/fprintd.service.d/vfs491-rs.conf` enables the
   `virtual_image` driver allowlist, creates `/run/vfs491-rs` with mode `0700`
@@ -81,9 +81,15 @@ Run the checks before installing:
 
 ```bash
 cargo fmt -- --check
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo audit
 ```
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs `cargo test --locked`,
+`cargo clippy --all-targets --locked -- -D warnings` and `cargo audit` on every
+push and pull request; `libusb-1.0-0-dev` and `pkg-config` are installed for the
+build.
 
 #### Arch Linux package
 
@@ -95,6 +101,11 @@ git clone https://github.com/NablaShell/vfs491-rs.git
 cd vfs491-rs/contrib/arch
 makepkg -si
 ```
+
+The package installs the binary, systemd unit and drop-in, udev rule and the
+asset extractor at `/usr/share/vfs491-rs/extract_assets.py`. `python` is a hard
+dependency; `rpm-tools` and `cpio` are optional dependencies used only when
+extracting assets from an RPM package.
 
 A prebuilt `vfs491-rs-x86_64-unknown-linux-gnu.tar.gz` binary, the systemd
 unit and the udev rule are also attached to the GitHub Releases page. External
@@ -147,7 +158,10 @@ python3 scripts/extract_assets.py \
 The input may be an HP SoftPaq tar archive, an RPM
 (`Validity-Sensor-Setup*.rpm`), an extracted directory, or a raw
 `validity-sensor` ELF. `--capture-configs` is required for swipe capture; the
-extracted layout contains `patch1.bin`, `patch2.bin` and `capture/`.
+extracted layout contains `patch1.bin`, `patch2.bin` and `capture/`. On Arch
+Linux the script is also installed as
+`/usr/share/vfs491-rs/extract_assets.py`; RPM extraction additionally requires
+`rpm2cpio` (`rpm-tools`) and `cpio`.
 
 Install the assets under `/var/lib/vfs491-rs/assets` with root-only
 permissions (`0700` directories, `0600` files, `root:root`):
@@ -172,10 +186,18 @@ rm -rf /tmp/vfs491-assets
 sudo install -Dm644 contrib/vfs491-rs.service /etc/systemd/system/vfs491-rs.service
 sudo install -Dm644 contrib/fprintd.service.d/vfs491-rs.conf \
   /etc/systemd/system/fprintd.service.d/vfs491-rs.conf
+sudo install -Dm644 contrib/99-vfs491-rs.rules \
+  /usr/lib/udev/rules.d/99-vfs491-rs.rules
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=138a
 sudo systemctl daemon-reload
 sudo systemctl enable --now vfs491-rs.service
 sudo systemctl restart fprintd.service
 ```
+
+The udev rule grants local session access (`uaccess`, mode `0660`) to the
+sensor for direct `probe` / `capture-pgm` use without root; the daemon itself
+still runs as root.
 
 `fprintd.service` is static / D-Bus activated, so do not enable it directly.
 Verify the services and the restrictive permissions:
@@ -267,6 +289,20 @@ out.
 - Make sure no `fprintd-enroll`/`fprintd-verify` process is left waiting
   between attempts; restart `fprintd.service` if the sensor state is stale.
 
+### Security & Code Review
+
+This driver implements a reverse-engineered TLS-wrapped USB protocol from
+scratch in Rust (~6,500 lines in `src/`, including unit tests). The crate is
+mostly safe Rust with a single `unsafe` call to `libc::poll` in `src/daemon.rs`.
+CI runs unit tests, `cargo clippy --all-targets -- -D warnings` and
+`cargo audit`, and the daemon runs inside a hardened `systemd` sandbox.
+**Independent security audits and code reviews are very welcome**—especially
+around the custom TLS handshake, USB packet/record parsing, and frame-stitching
+math.
+
+See [SECURITY.md](SECURITY.md) for the threat model, audit scope and private
+vulnerability reporting instructions.
+
 ### License
 
 Dual-licensed under either of:
@@ -330,7 +366,7 @@ libfprint 2.
   устанавливаются отдельно с ограничительными правами.
 - **Песочница systemd:** `contrib/vfs491-rs.service` запускает демон с
   `ProtectSystem=strict`, `ProtectHome=yes`,
-  `ReadOnlyPaths=/var/lib/vfs491-rs`, `ReadWritePaths=/var/lib/fprint`,
+  `ReadOnlyPaths=/var/lib/vfs491-rs`,
   `StateDirectoryMode=0700`, `PrivateTmp=true`, `NoNewPrivileges=true` и
   фильтром системных вызовов. Drop-in
   `contrib/fprintd.service.d/vfs491-rs.conf` включает allowlist драйвера
@@ -360,9 +396,15 @@ sudo install -Dm755 target/release/vfs491-rs /usr/local/bin/vfs491-rs
 
 ```bash
 cargo fmt -- --check
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo audit
 ```
+
+GitHub Actions CI (`.github/workflows/ci.yml`) при каждом push и pull request
+запускает `cargo test --locked`,
+`cargo clippy --all-targets --locked -- -D warnings` и `cargo audit`; для
+сборки устанавливаются `libusb-1.0-0-dev` и `pkg-config`.
 
 #### Пакет для Arch Linux
 
@@ -374,6 +416,11 @@ git clone https://github.com/NablaShell/vfs491-rs.git
 cd vfs491-rs/contrib/arch
 makepkg -si
 ```
+
+Пакет устанавливает бинарник, systemd-юнит и drop-in, правило udev, а также
+скрипт извлечения ассетов в `/usr/share/vfs491-rs/extract_assets.py`. `python`
+является обязательной зависимостью; `rpm-tools` и `cpio` — необязательные
+зависимости, нужные только для извлечения ассетов из RPM-пакета.
 
 Готовый бинарник `vfs491-rs-x86_64-unknown-linux-gnu.tar.gz`, systemd-юнит и
 правило udev также прикреплены к GitHub Releases. Внешние ассеты HP по-прежнему
@@ -430,6 +477,9 @@ python3 scripts/extract_assets.py \
 (`Validity-Sensor-Setup*.rpm`), распакованный каталог или исходный ELF
 `validity-sensor`. Для захвата свайпов обязателен флаг `--capture-configs`;
 в результате получаются `patch1.bin`, `patch2.bin` и каталог `capture/`.
+В Arch Linux скрипт также устанавливается как
+`/usr/share/vfs491-rs/extract_assets.py`; для извлечения из RPM дополнительно
+нужны `rpm2cpio` (`rpm-tools`) и `cpio`.
 
 Установите ассеты в `/var/lib/vfs491-rs/assets` с правами только для root
 (каталоги `0700`, файлы `0600`, владелец `root:root`):
@@ -454,10 +504,18 @@ rm -rf /tmp/vfs491-assets
 sudo install -Dm644 contrib/vfs491-rs.service /etc/systemd/system/vfs491-rs.service
 sudo install -Dm644 contrib/fprintd.service.d/vfs491-rs.conf \
   /etc/systemd/system/fprintd.service.d/vfs491-rs.conf
+sudo install -Dm644 contrib/99-vfs491-rs.rules \
+  /usr/lib/udev/rules.d/99-vfs491-rs.rules
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=138a
 sudo systemctl daemon-reload
 sudo systemctl enable --now vfs491-rs.service
 sudo systemctl restart fprintd.service
 ```
+
+Правило udev предоставляет локальной сессии доступ (`uaccess`, режим `0660`)
+к сенсору для прямого запуска `probe` / `capture-pgm` без root; сам демон
+по-прежнему работает от root.
 
 `fprintd.service` статический и активируется через D-Bus, поэтому напрямую
 включать его не нужно. Проверьте состояние служб и права:
@@ -550,6 +608,20 @@ root-сессию и проверяйте настройку командами 
 - Убедитесь, что между попытками не осталось зависшего процесса
   `fprintd-enroll`/`fprintd-verify`; при устаревшем состоянии сенсора
   перезапустите `fprintd.service`.
+
+### Безопасность и код-ревью
+
+Драйвер реализует восстановленный методом обратной разработки USB-протокол
+поверх TLS с нуля на Rust (~6 500 строк в `src/` вместе с юнит-тестами).
+Крейт почти полностью написан на безопасном Rust; единственный вызов
+`unsafe` — `libc::poll` в `src/daemon.rs`. CI запускает юнит-тесты,
+`cargo clippy --all-targets -- -D warnings` и `cargo audit`, а демон работает
+в усиленной песочнице `systemd`. **Независимые аудиты безопасности и код-ревью
+очень приветствуются** — особенно рукописного TLS handshake, парсинга
+USB-пакетов/записей и математики склейки кадров.
+
+Модель угроз, область аудита и порядок приватного сообщения об уязвимостях
+описаны в [SECURITY.md](SECURITY.md).
 
 ### Лицензия
 

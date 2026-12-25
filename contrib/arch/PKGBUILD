@@ -6,7 +6,8 @@ pkgdesc="User-space driver for Validity Sensors VFS491 (138a:003d)"
 arch=('x86_64')
 url="https://github.com/NablaShell/vfs491-rs"
 license=('MIT' 'Apache-2.0')
-depends=('glibc' 'gcc-libs' 'libusb')
+depends=('glibc' 'gcc-libs' 'libusb' 'python')
+optdepends=('rpm-tools: extract assets from HP RPM packages' 'cpio: extract assets from HP RPM packages')
 makedepends=('cargo' 'git')
 source=("git+${url}.git#tag=v${pkgver}")
 sha256sums=('SKIP')
@@ -31,6 +32,9 @@ package() {
 
   install -Dm644 contrib/99-vfs491-rs.rules \
     "$pkgdir/usr/lib/udev/rules.d/99-vfs491-rs.rules"
+
+  install -Dm755 scripts/extract_assets.py \
+    "$pkgdir/usr/share/$pkgname/extract_assets.py"
 
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
