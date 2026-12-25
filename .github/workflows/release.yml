@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release artifacts
+        run: |
+          mkdir -p dist/release
+          cp target/release/vfs491-rs dist/release/
+          cp contrib/vfs491-rs.service dist/release/
+          cp contrib/99-vfs491-rs.rules dist/release/
+          cp -r contrib/fprintd.service.d dist/release/
+          cp scripts/extract_assets.py dist/release/
+          cp README.md SECURITY.md LICENSE* dist/release/ 2>/dev/null || true
+          tar -czf dist/vfs491-rs-x86_64-unknown-linux-gnu.tar.gz -C dist/release .
+          cp contrib/vfs491-rs.service contrib/99-vfs491-rs.rules scripts/extract_assets.py dist/
+          (cd dist && sha256sum vfs491-rs-x86_64-unknown-linux-gnu.tar.gz vfs491-rs.service 99-vfs491-rs.rules extract_assets.py > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/vfs491-rs-x86_64-unknown-linux-gnu.tar.gz
+            dist/vfs491-rs.service
+            dist/99-vfs491-rs.rules
+            dist/extract_assets.py
+            dist/SHA256SUMS
