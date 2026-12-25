@@ -37,7 +37,15 @@ daemon and connects the sensor to the standard Linux fingerprint stack
   request it performs one sensor capture, reconstructs a normalized 200-pixel
   wide grayscale PGM raster in memory, and streams the `[width][height][pixels]`
   frame to libfprint. `fprintd` then performs enrollment and verification
-  through its normal D-Bus API.
+  through its normal D-Bus API. The daemon reconnects when a client closes the
+  socket and sends a retry status to libfprint when a capture attempt fails.
+- **Raw swipe capture pipeline:** the raw path runs the vendor prelude assets
+  (`E13` warmup, calibration/run patches and config commands), then plaintext
+  capture is tried first and retried with a runtime AES-CBC security blob if
+  the sensor rejects it. While waiting it polls `GetFingerState` and drains
+  EP `0x82`, then splits 208/272/288-byte frames, filters
+  inactive/background and stationary rows, and resamples the active raster to
+  at most 300 rows.
 - **No proprietary blobs in the repository:** firmware patch images and print
   configuration blobs are extracted by the user from the official HP package
   with `scripts/extract_assets.py` and installed separately with restrictive
@@ -75,6 +83,36 @@ cargo fmt -- --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+The release profile in `Cargo.toml` is tuned for a compact stripped binary:
+`opt-level = "z"`, LTO, `codegen-units = 1`, `strip = true` and
+`panic = "abort"`. Because release panics abort, the runtime and parsers use
+`Result`-based error propagation, checked/saturating arithmetic and fallible
+numeric conversions instead of `unwrap()`/`expect()` or unchecked indexing.
+
+### CLI commands
+
+All commands accept `--vid` / `--pid` (hex USB IDs, default `138a` / `003d`)
+and optional `--bus` / `--address` (hex USB bus and address selectors).
+`init`, `capture-pgm` and `daemon` also accept `--verbose`.
+
+- `vfs491-rs probe` — print USB descriptors, interfaces/endpoints, the raw
+  `GET_DESCRIPTOR(Device)` fields and plaintext `GetVersion`/`VersionInfo`
+  diagnostics.
+- `vfs491-rs init [--assets-dir DIR] [--patch1 FILE] [--patch2 FILE] [--patch LEGACY_FILE] [--verbose]`
+  — validate `patch1.bin` / `patch2.bin`, run cold init, parse the SPI EAT and
+  decrypt partition `0xd`, then perform the RSA TLS handshake. `--patch1` and
+  `--patch2` override files from `--assets-dir`; `--patch` is a legacy alias
+  for `--patch1`.
+- `vfs491-rs capture-pgm --assets-dir DIR [-o FILE] [--print-config FILE] [--timeout SEC] [--param8 HEX] [--mode HEX] [--encrypt-fp] [--verbose]`
+  — capture one swipe and write a grayscale PGM (default `fingerprint.pgm`,
+  timeout 15 s). Without `--print-config` it runs the raw vendor swipe prelude
+  from `capture/`; `--param8` / `--mode` override the last capture stage header,
+  and `--encrypt-fp` forces the runtime security blob.
+- `vfs491-rs daemon --assets-dir DIR [--socket PATH] [--print-config FILE] [--timeout SEC] [--encrypt-fp] [--verbose]`
+  — serve libfprint's `virtual_image` Unix socket (default
+  `/run/vfs491-rs/virtual-image.sock`, 60 s per swipe), reconnecting after
+  client disconnects and reporting retry status on capture failures.
 
 ### Installation
 
@@ -192,8 +230,9 @@ out.
   `vfs491-rs` daemon) can connect.
 - All parsers for USB replies, TLS records, SPI EAT data, EP `0x82` scanline
   frames and the virtual-image stream validate lengths and return errors for
-  malformed or truncated input; runtime code does not use `unwrap()`/`expect()`
-  or panic macros.
+  malformed or truncated input; runtime code uses `Result` error propagation,
+  checked/saturating arithmetic and fallible conversions instead of
+  `unwrap()`/`expect()`, unchecked indexing or panic macros.
 - Proprietary binaries, certificates, extracted keys, dumps and `.pgm` files
   are excluded from version control via `.gitignore` and are not shipped in
   this repository.
@@ -259,7 +298,16 @@ libfprint 2.
   выполняет один захват с сенсора, восстанавливает в памяти нормированный
   200-пиксельный по ширине grayscale-растр и передаёт libfprint кадр
   `[width][height][pixels]`. После этого `fprintd` выполняет регистрацию и
-  проверку через свой обычный D-Bus API.
+  проверку через свой обычный D-Bus API. При закрытии клиентом сокета демон
+  переподключается, а при неудачном захвате отправляет libfprint статус
+  повтора.
+- **Конвейер захвата сырого свайпа:** сырой путь отрабатывает prelude-ассеты
+  производителя (прогрев `E13`, калибровочные/рабочие патчи и config-команды),
+  затем выполняется попытка plaintext-захвата, которая при отказе сенсора
+  повторяется с генерируемым в рантайме AES-CBC security blob. В ожидании
+  данные опрашивают `GetFingerState`, параллельно вычитывая EP `0x82`, после
+  чего разбирают кадры 208/272/288 байт, отбрасывают неактивные/фоновые и
+  неподвижные строки и пересэмплируют активный растр максимум до 300 строк.
 - **В репозитории нет проприетарных бинарных данных:** образы патчей
   прошивки и конфигурационные blob-ы извлекаются пользователем из
   официального пакета HP с помощью `scripts/extract_assets.py` и
@@ -298,6 +346,39 @@ cargo fmt -- --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+Release-профиль в `Cargo.toml` настроен на компактный stripped-бинарник:
+`opt-level = "z"`, LTO, `codegen-units = 1`, `strip = true` и
+`panic = "abort"`. Поскольку паника в release-сборке аварийно завершает
+процесс, рантайм и парсеры используют возврат ошибок через `Result`,
+проверяемую/насыщающую арифметику и безопасные числовые преобразования
+вместо `unwrap()`/`expect()` или неконтролируемой индексации.
+
+### Команды CLI
+
+Все команды принимают `--vid` / `--pid` (шестнадцатеричные USB ID, по
+умолчанию `138a` / `003d`) и необязательные `--bus` / `--address`
+(шестнадцатеричные селекторы шины и адреса USB). Команды `init`,
+`capture-pgm` и `daemon` также принимают `--verbose`.
+
+- `vfs491-rs probe` — выводит USB-дескрипторы, интерфейсы/эндпойнты, поля
+  сырого `GET_DESCRIPTOR(Device)` и диагностику plaintext
+  `GetVersion`/`VersionInfo`.
+- `vfs491-rs init [--assets-dir DIR] [--patch1 FILE] [--patch2 FILE] [--patch LEGACY_FILE] [--verbose]`
+  — проверяет `patch1.bin` / `patch2.bin`, выполняет холодную инициализацию,
+  разбор SPI EAT и расшифровку раздела `0xd`, затем RSA TLS handshake.
+  `--patch1` и `--patch2` переопределяют файлы из `--assets-dir`; `--patch` —
+  устаревший псевдоним для `--patch1`.
+- `vfs491-rs capture-pgm --assets-dir DIR [-o FILE] [--print-config FILE] [--timeout SEC] [--param8 HEX] [--mode HEX] [--encrypt-fp] [--verbose]`
+  — выполняет захват одного свайпа и записывает grayscale PGM (по умолчанию
+  `fingerprint.pgm`, таймаут 15 с). Без `--print-config` используется сырой
+  prelude производителя из `capture/`; `--param8` / `--mode` переопределяют
+  заголовок последней стадии захвата, а `--encrypt-fp` принудительно включает
+  runtime security blob.
+- `vfs491-rs daemon --assets-dir DIR [--socket PATH] [--print-config FILE] [--timeout SEC] [--encrypt-fp] [--verbose]`
+  — обслуживает UNIX-сокет `virtual_image` библиотеки libfprint (по умолчанию
+  `/run/vfs491-rs/virtual-image.sock`, 60 с на свайп), переподключается после
+  отключения клиента и сообщает статус повтора при ошибках захвата.
 
 ### Установка
 
@@ -416,7 +497,9 @@ root-сессию и проверяйте настройку командами 
   root (`fprintd` и демон `vfs491-rs`).
 - Все парсеры USB-ответов, TLS-записей, данных SPI EAT, кадров EP `0x82` и
   потока `virtual_image` проверяют длины и возвращают ошибки при битых или
-  обрезанных данных; в рантайм-коде нет `unwrap()`/`expect()` и паник.
+  обрезанных данных; в рантайм-коде используются возврат ошибок через
+  `Result`, проверяемая/насыщающая арифметика и безопасные преобразования
+  вместо `unwrap()`/`expect()`, неконтролируемой индексации и паник.
 - Проприетарные бинарники, сертификаты, извлечённые ключи, дампы и файлы
   `.pgm` исключены из контроля версий через `.gitignore` и не поставляются в
   этом репозитории.

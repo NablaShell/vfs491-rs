@@ -17,3 +17,10 @@ rand = "0.8"
 rsa = "0.9"
 rusb = "0.9.4"
 sha1 = "0.10"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

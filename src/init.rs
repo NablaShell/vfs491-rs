@@ -41,8 +41,7 @@ pub fn validate_patch_image(data: &[u8], expected_len: usize, name: &str) -> Res
         data.len()
     );
     ensure!(
-        data.len() >= PATCH_WIRE_PREFIX.len()
-            && data[..PATCH_WIRE_PREFIX.len()] == PATCH_WIRE_PREFIX,
+        data.get(..PATCH_WIRE_PREFIX.len()) == Some(PATCH_WIRE_PREFIX.as_slice()),
         "{name}: missing 5-byte DownloadPatch wire prefix 06 02 00 00 01"
     );
     Ok(())
@@ -73,39 +72,30 @@ impl SpiStorage {
             dump.len()
         );
         ensure!(
-            &dump[..4] == b"EAT\"",
+            dump.get(..4) == Some(b"EAT\"".as_slice()),
             "SPI dump header mismatch: expected 45 41 54 22 (EAT\"), got {}",
-            hex::encode(&dump[..4])
+            hex::encode(dump.get(..4).unwrap_or_default())
         );
 
         let mut entries = Vec::new();
         let mut cursor = 0x0e_usize;
-        while cursor + 10 <= dump.len() {
-            let id = dump[cursor];
+        while cursor.saturating_add(10) <= dump.len() {
+            let Some(record) = dump.get(cursor..cursor.saturating_add(10)) else {
+                break;
+            };
+            let &[id, o0, o1, o2, o3, l0, l1, l2, l3, _pad] = record else {
+                break;
+            };
             if id == 0xff {
                 break;
             }
-            let offset = u32::from_le_bytes([
-                dump[cursor + 1],
-                dump[cursor + 2],
-                dump[cursor + 3],
-                dump[cursor + 4],
-            ]);
-            let length = u32::from_le_bytes([
-                dump[cursor + 5],
-                dump[cursor + 6],
-                dump[cursor + 7],
-                dump[cursor + 8],
-            ]);
+            let offset = u32::from_le_bytes([o0, o1, o2, o3]);
+            let length = u32::from_le_bytes([l0, l1, l2, l3]);
             let data = offset.checked_sub(SPI_DUMP_BASE).and_then(|relative| {
                 let start = usize::try_from(relative).ok()?;
                 let len = usize::try_from(length).ok()?;
                 let end = start.checked_add(len)?;
-                if end <= dump.len() {
-                    Some(dump[start..end].to_vec())
-                } else {
-                    None
-                }
+                dump.get(start..end).map(<[u8]>::to_vec)
             });
             entries.push(StorageEntry {
                 id,
@@ -113,7 +103,7 @@ impl SpiStorage {
                 length,
                 data,
             });
-            cursor += 10;
+            cursor = cursor.saturating_add(10);
         }
         ensure!(!entries.is_empty(), "SPI EAT contains no records");
         Ok(Self { entries })
@@ -164,10 +154,18 @@ pub fn build_spi_read_command(arg2: usize, field: u32, trailing: &[u8]) -> Resul
         .checked_add(arg2)
         .ok_or_else(|| anyhow!("SPIBulkRead command length overflow"))?;
     let mut buf = vec![0u8; len];
-    buf[0] = 0x1f;
-    buf[1..5].copy_from_slice(&arg2_u32.to_le_bytes());
-    buf[5..9].copy_from_slice(&field.to_le_bytes());
-    buf[SPI_COMMAND_HEADER_LEN..].copy_from_slice(trailing);
+    if let Some(slot) = buf.first_mut() {
+        *slot = 0x1f;
+    }
+    buf.get_mut(1..5)
+        .context("SPIBulkRead command header out of bounds")?
+        .copy_from_slice(&arg2_u32.to_le_bytes());
+    buf.get_mut(5..9)
+        .context("SPIBulkRead command header out of bounds")?
+        .copy_from_slice(&field.to_le_bytes());
+    buf.get_mut(SPI_COMMAND_HEADER_LEN..)
+        .context("SPIBulkRead trailing range out of bounds")?
+        .copy_from_slice(trailing);
     Ok(buf)
 }
 
@@ -192,7 +190,10 @@ fn get_version(device: &UsbDevice, label: &str, verbose: bool) -> Result<(Vec<u8
     let n = device
         .read_reply(&mut buf)
         .with_context(|| format!("{label}: GetVersion reply failed"))?;
-    let raw = buf[..n].to_vec();
+    let raw = buf
+        .get(..n)
+        .context("GetVersion reply length exceeds buffer")?
+        .to_vec();
     ensure!(
         raw.len() >= GET_VERSION_REPLY_LEN,
         "{label}: short GetVersion reply: got {} bytes, need {GET_VERSION_REPLY_LEN}",
@@ -218,11 +219,12 @@ fn get_version(device: &UsbDevice, label: &str, verbose: bool) -> Result<(Vec<u8
 fn handshake_message(typ: u8, body: &[u8]) -> Result<Vec<u8>> {
     let len = u32::try_from(body.len()).context("handshake body too large")?;
     ensure!(len <= 0x00ff_ffff, "handshake body exceeds 24-bit length");
-    let mut out = Vec::with_capacity(4 + body.len());
+    let mut out = Vec::with_capacity(body.len().saturating_add(4));
     out.push(typ);
-    out.push(((len >> 16) & 0xff) as u8);
-    out.push(((len >> 8) & 0xff) as u8);
-    out.push((len & 0xff) as u8);
+    let [_, len_hi, len_mid, len_lo] = len.to_be_bytes();
+    out.push(len_hi);
+    out.push(len_mid);
+    out.push(len_lo);
     out.extend_from_slice(body);
     Ok(out)
 }
@@ -252,7 +254,7 @@ fn build_client_hello(client_random: &[u8; 32], rsa_mode: bool) -> Result<(Vec<u
 fn wrap_handshake_transport(payload_after_prefix: &[u8]) -> Result<Vec<u8>> {
     let len = u16::try_from(payload_after_prefix.len())
         .context("handshake transport payload exceeds 16-bit length")?;
-    let mut out = Vec::with_capacity(3 + payload_after_prefix.len());
+    let mut out = Vec::with_capacity(payload_after_prefix.len().saturating_add(3));
     out.push(0x11);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(payload_after_prefix);
@@ -272,24 +274,41 @@ fn parse_server_hello(body: &[u8]) -> Result<([u8; 32], u16, usize)> {
         "ServerHello body too short: {} bytes",
         body.len()
     );
+    let Some(&[version_major, version_minor]) = body.get(..2) else {
+        bail!("ServerHello body too short: {} bytes", body.len());
+    };
     ensure!(
-        body[0] == 0x03 && body[1] == 0x00,
-        "ServerHello version mismatch: {:02x}{:02x}",
-        body[0],
-        body[1]
+        version_major == 0x03 && version_minor == 0x00,
+        "ServerHello version mismatch: {version_major:02x}{version_minor:02x}"
     );
-    let server_random: [u8; 32] = body[2..34]
-        .try_into()
-        .map_err(|_| anyhow!("invalid ServerHello random"))?;
-    let session_id_len = body[34] as usize;
+    let server_random: [u8; 32] = body
+        .get(2..34)
+        .context("ServerHello truncated before random")
+        .and_then(|bytes| {
+            bytes
+                .try_into()
+                .map_err(|_| anyhow!("invalid ServerHello random"))
+        })?;
+    let session_id_len = usize::from(
+        *body
+            .get(34)
+            .ok_or_else(|| anyhow!("ServerHello truncated before session ID"))?,
+    );
     let suite_offset = 35usize
         .checked_add(session_id_len)
         .ok_or_else(|| anyhow!("ServerHello session ID overflow"))?;
     ensure!(
-        suite_offset + 3 <= body.len(),
+        suite_offset.saturating_add(3) <= body.len(),
         "ServerHello truncated after session ID"
     );
-    let cipher_suite = u16::from_be_bytes([body[suite_offset], body[suite_offset + 1]]);
+    let suite_bytes = body
+        .get(suite_offset..suite_offset.saturating_add(2))
+        .context("ServerHello truncated before cipher suite")?;
+    let cipher_suite = u16::from_be_bytes(
+        suite_bytes
+            .try_into()
+            .map_err(|_| anyhow!("invalid ServerHello cipher suite"))?,
+    );
     let key_len = cipher_key_len(cipher_suite)
         .ok_or_else(|| anyhow!("sensor selected unknown cipher suite 0x{cipher_suite:04x}"))?;
     ensure!(
@@ -313,36 +332,61 @@ fn process_server_flight(flight: &[u8], client_hello_message: &[u8]) -> Result<S
     let mut messages = Vec::new();
     let mut offset = 0usize;
     while offset < handshake_stream.len() {
+        let remaining = handshake_stream
+            .get(offset..)
+            .context("handshake offset out of bounds")?;
         ensure!(
-            handshake_stream.len() - offset >= 4,
+            remaining.len() >= 4,
             "truncated handshake header in server flight"
         );
-        let typ = handshake_stream[offset];
-        let len = ((handshake_stream[offset + 1] as usize) << 16)
-            | ((handshake_stream[offset + 2] as usize) << 8)
-            | (handshake_stream[offset + 3] as usize);
-        let end = offset + 4 + len;
+        let Some(&[typ, len_hi, len_mid, len_lo]) = remaining.get(..4) else {
+            bail!("truncated handshake header in server flight");
+        };
+        let len = (usize::from(len_hi) << 16)
+            | (usize::from(len_mid) << 8)
+            | usize::from(len_lo);
+        let header_end = offset
+            .checked_add(4)
+            .ok_or_else(|| anyhow!("handshake offset overflow"))?;
+        let end = header_end
+            .checked_add(len)
+            .ok_or_else(|| anyhow!("handshake message length overflow"))?;
         ensure!(
             end <= handshake_stream.len(),
             "truncated handshake message 0x{typ:02x} in server flight"
         );
-        messages.push((typ, handshake_stream[offset..end].to_vec()));
+        let message = handshake_stream
+            .get(offset..end)
+            .context("handshake message out of bounds")?
+            .to_vec();
+        messages.push((typ, message));
         offset = end;
     }
     ensure!(
-        !messages.is_empty() && messages[0].0 == HANDSHAKE_SERVER_HELLO,
+        !messages.is_empty(),
         "server flight does not start with ServerHello"
     );
-    let (server_random, cipher_suite, key_len) = parse_server_hello(&messages[0].1[4..])?;
+    let first_message = messages
+        .first()
+        .ok_or_else(|| anyhow!("server flight does not start with ServerHello"))?;
+    ensure!(
+        first_message.0 == HANDSHAKE_SERVER_HELLO,
+        "server flight does not start with ServerHello"
+    );
+    let hello_body = first_message
+        .1
+        .get(4..)
+        .context("ServerHello message shorter than header")?;
+    let (server_random, cipher_suite, key_len) = parse_server_hello(hello_body)?;
 
     let mut transcript = client_hello_message.to_vec();
     let mut saw_done = false;
     for (typ, message) in &messages {
         transcript.extend_from_slice(message);
         match *typ {
-            HANDSHAKE_SERVER_HELLO => {}
-            HANDSHAKE_CERTIFICATE => {}
-            HANDSHAKE_CERTIFICATE_REQUEST => {}
+            HANDSHAKE_SERVER_HELLO
+            | HANDSHAKE_CERTIFICATE
+            | HANDSHAKE_CERTIFICATE_REQUEST => {}
             HANDSHAKE_SERVER_HELLO_DONE => saw_done = true,
             other => bail!("unexpected handshake message 0x{other:02x} in server flight"),
         }
@@ -357,15 +401,15 @@ fn process_server_flight(flight: &[u8], client_hello_message: &[u8]) -> Result<S
 }
 
 fn build_certificate_message(client_cert_body: &[u8]) -> Result<Vec<u8>> {
+    const CERT_HEADER: [u8; 14] = [
+        0x00, 0x01, 0x15, 0x00, 0x01, 0x08, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+    ];
     ensure!(
         client_cert_body.len() == 0x100,
         "client certificate storage item 0xc has unexpected length {}",
         client_cert_body.len()
     );
-    const CERT_HEADER: [u8; 14] = [
-        0x00, 0x01, 0x15, 0x00, 0x01, 0x08, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
-    ];
-    let mut body = Vec::with_capacity(CERT_HEADER.len() + client_cert_body.len());
+    let mut body = Vec::with_capacity(CERT_HEADER.len().saturating_add(client_cert_body.len()));
     body.extend_from_slice(&CERT_HEADER);
     body.extend_from_slice(client_cert_body);
     handshake_message(HANDSHAKE_CERTIFICATE, &body)
@@ -380,6 +424,163 @@ struct HandshakeResult {
     write_cipher: RecordCipher,
     read_cipher: RecordCipher,
     post_handshake_app_data: Vec<Vec<u8>>,
+}
+
+fn begin_handshake(
+    device: &UsbDevice,
+    rng: &mut impl RngCore,
+    verbose: bool,
+) -> Result<([u8; 32], ServerFlightInfo)> {
+    let mut client_random = [0u8; 32];
+    rng.fill_bytes(&mut client_random);
+    let (client_hello_message, client_hello_record) = build_client_hello(&client_random, true)?;
+    let client_hello_wire = wrap_handshake_transport(&client_hello_record)?;
+    if verbose {
+        println!(
+            "  ClientHello wire ({} B): {}",
+            client_hello_wire.len(),
+            hex::encode(&client_hello_wire)
+        );
+    } else {
+        let prefix = client_hello_wire.get(1..3).unwrap_or_default();
+        println!(
+            "  ClientHello: {} B (transport prefix 11 {:02x} {:02x})",
+            client_hello_wire.len(),
+            prefix.first().copied().unwrap_or(0),
+            prefix.get(1).copied().unwrap_or(0)
+        );
+    }
+    device
+        .write_command(&client_hello_wire)
+        .context("ClientHello write failed")?;
+
+    let mut server_buf = vec![0u8; 256];
+    let n = device
+        .read_reply(&mut server_buf)
+        .context("server handshake flight read failed")?;
+    let server_flight = server_buf
+        .get(..n)
+        .context("server handshake flight length exceeds buffer")?;
+    if verbose {
+        println!("  server flight ({} B): {}", n, hex::encode(server_flight));
+    } else {
+        println!("  server flight: {n} B");
+    }
+    let info = process_server_flight(server_flight, &client_hello_message)
+        .context("failed to process server handshake flight")?;
+    println!(
+        "  ServerHello: cipher suite 0x{:04x} (key_len {}), server_random {}",
+        info.cipher_suite,
+        info.key_len,
+        hex::encode(info.server_random)
+    );
+    Ok((client_random, info))
+}
+
+fn finish_handshake(
+    device: &UsbDevice,
+    keys: &KeyMaterial,
+    expected_server_finished: &[u8; 36],
+    verbose: bool,
+) -> Result<(RecordCipher, Vec<Vec<u8>>)> {
+    let mut flight2_buf = vec![0u8; 512];
+    let n2 = device
+        .read_reply(&mut flight2_buf)
+        .context("server flight2 read failed")?;
+    let server_flight2 = flight2_buf
+        .get(..n2)
+        .context("server flight2 length exceeds buffer")?;
+    if verbose {
+        println!(
+            "  server flight2 ({} B): {}",
+            n2,
+            hex::encode(server_flight2)
+        );
+    } else {
+        println!("  server flight2: {n2} B");
+    }
+
+    let mut read_cipher = RecordCipher::inactive();
+    let mut activated = false;
+    let mut server_finished_verified = false;
+    let mut post_handshake_app_data = Vec::new();
+    for record in split_records(server_flight2).context("failed to split server flight2")? {
+        match record.typ {
+            RECORD_CHANGE_CIPHER_SPEC => {
+                ensure!(!activated, "duplicate ChangeCipherSpec in server flight2");
+                ensure!(
+                    record.payload == [0x01],
+                    "unexpected ChangeCipherSpec payload {}",
+                    hex::encode(record.payload)
+                );
+                read_cipher = RecordCipher::activate(
+                    keys.server_key.clone(),
+                    keys.server_mac,
+                    keys.server_iv,
+                )?;
+                activated = true;
+            }
+            RECORD_HANDSHAKE => {
+                ensure!(
+                    activated,
+                    "encrypted server Finished arrived before ChangeCipherSpec"
+                );
+                let opened = read_cipher
+                    .open(record.raw)
+                    .context("server Finished record open failed")?;
+                ensure!(
+                    opened.payload.len() == 40,
+                    "unexpected server Finished message length {}",
+                    opened.payload.len()
+                );
+                let finished_header = opened.payload.get(..4).unwrap_or_default();
+                let Some(&[message_type, len_hi, len_mid, len_lo]) =
+                    opened.payload.get(..4)
+                else {
+                    bail!("unexpected server Finished header {}", hex::encode(finished_header));
+                };
+                ensure!(
+                    message_type == HANDSHAKE_FINISHED
+                        && [len_hi, len_mid, len_lo] == [0x00, 0x00, 0x24],
+                    "unexpected server Finished header {}",
+                    hex::encode(finished_header)
+                );
+                let verify_data = opened
+                    .payload
+                    .get(4..40)
+                    .context("unexpected server Finished header length")?;
+                ensure!(
+                    verify_data == expected_server_finished.as_slice(),
+                    "server Finished verify_data mismatch"
+                );
+                server_finished_verified = true;
+            }
+            RECORD_APPLICATION_DATA => {
+                ensure!(
+                    activated,
+                    "encrypted app-data arrived before ChangeCipherSpec"
+                );
+                let opened = read_cipher
+                    .open(record.raw)
+                    .context("post-handshake app-data record open failed")?;
+                post_handshake_app_data.push(opened.payload);
+            }
+            RECORD_ALERT => {
+                bail!("server sent TLS alert: {}", hex::encode(record.payload));
+            }
+            other => bail!("unexpected record type 0x{other:02x} in server flight2"),
+        }
+    }
+    ensure!(activated, "server flight2 missing ChangeCipherSpec");
+    ensure!(
+        server_finished_verified,
+        "server flight2 missing valid Finished message"
+    );
+    println!(
+        "  server Finished verified strictly ({} post-handshake app-data record(s))",
+        post_handshake_app_data.len()
+    );
+    Ok((read_cipher, post_handshake_app_data))
 }
 
 fn perform_handshake(
@@ -402,46 +603,7 @@ fn perform_handshake(
     );
 
     let mut rng = rand::thread_rng();
-    let mut client_random = [0u8; 32];
-    rng.fill_bytes(&mut client_random);
-    let (client_hello_message, client_hello_record) = build_client_hello(&client_random, true)?;
-    let client_hello_wire = wrap_handshake_transport(&client_hello_record)?;
-    if verbose {
-        println!(
-            "  ClientHello wire ({} B): {}",
-            client_hello_wire.len(),
-            hex::encode(&client_hello_wire)
-        );
-    } else {
-        println!(
-            "  ClientHello: {} B (transport prefix 11 {:02x} {:02x})",
-            client_hello_wire.len(),
-            client_hello_wire[1],
-            client_hello_wire[2]
-        );
-    }
-    device
-        .write_command(&client_hello_wire)
-        .context("ClientHello write failed")?;
-
-    let mut server_buf = vec![0u8; 256];
-    let n = device
-        .read_reply(&mut server_buf)
-        .context("server handshake flight read failed")?;
-    let server_flight = &server_buf[..n];
-    if verbose {
-        println!("  server flight ({} B): {}", n, hex::encode(server_flight));
-    } else {
-        println!("  server flight: {} B", n);
-    }
-    let info = process_server_flight(server_flight, &client_hello_message)
-        .context("failed to process server handshake flight")?;
-    println!(
-        "  ServerHello: cipher suite 0x{:04x} (key_len {}), server_random {}",
-        info.cipher_suite,
-        info.key_len,
-        hex::encode(info.server_random)
-    );
+    let (client_random, info) = begin_handshake(device, &mut rng, verbose)?;
 
     let mut premaster = [0u8; 48];
     premaster[0] = 0x03;
@@ -491,18 +653,22 @@ fn perform_handshake(
     flight_body.extend_from_slice(&flight_handshake);
     flight_body.extend_from_slice(&plaintext_record(RECORD_CHANGE_CIPHER_SPEC, &[0x01])?);
 
-    let mut write_cipher =
-        RecordCipher::activate(keys.client_key, keys.client_mac, keys.client_iv)?;
+    let mut write_cipher = RecordCipher::activate(
+        keys.client_key.clone(),
+        keys.client_mac,
+        keys.client_iv,
+    )?;
     let finished_message = handshake_message(HANDSHAKE_FINISHED, &client_finished)?;
     let finished_record = write_cipher.seal(RECORD_HANDSHAKE, &finished_message)?;
     flight_body.extend_from_slice(&finished_record);
 
     let client_flight = wrap_handshake_transport(&flight_body)?;
+    let client_prefix = client_flight.get(1..3).unwrap_or_default();
     println!(
         "  client flight: {} B (transport prefix 11 {:02x} {:02x}, handshake {} B, CCS, Finished {} B)",
         client_flight.len(),
-        client_flight[1],
-        client_flight[2],
+        client_prefix.first().copied().unwrap_or(0),
+        client_prefix.get(1).copied().unwrap_or(0),
         flight_handshake.len(),
         finished_record.len()
     );
@@ -510,91 +676,12 @@ fn perform_handshake(
         .write_command(&client_flight)
         .context("client handshake flight write failed")?;
 
-    let mut flight2_buf = vec![0u8; 512];
-    let n2 = device
-        .read_reply(&mut flight2_buf)
-        .context("server flight2 read failed")?;
-    let server_flight2 = &flight2_buf[..n2];
-    if verbose {
-        println!(
-            "  server flight2 ({} B): {}",
-            n2,
-            hex::encode(server_flight2)
-        );
-    } else {
-        println!("  server flight2: {} B", n2);
-    }
-
-    let mut read_cipher = RecordCipher::inactive();
-    let mut activated = false;
-    let mut server_finished_verified = false;
-    let mut post_handshake_app_data = Vec::new();
-    for record in split_records(server_flight2).context("failed to split server flight2")? {
-        match record.typ {
-            RECORD_CHANGE_CIPHER_SPEC => {
-                ensure!(!activated, "duplicate ChangeCipherSpec in server flight2");
-                ensure!(
-                    record.payload == [0x01],
-                    "unexpected ChangeCipherSpec payload {}",
-                    hex::encode(record.payload)
-                );
-                read_cipher = RecordCipher::activate(
-                    keys.server_key.clone(),
-                    keys.server_mac,
-                    keys.server_iv,
-                )?;
-                activated = true;
-            }
-            RECORD_HANDSHAKE => {
-                ensure!(
-                    activated,
-                    "encrypted server Finished arrived before ChangeCipherSpec"
-                );
-                let opened = read_cipher
-                    .open(record.raw)
-                    .context("server Finished record open failed")?;
-                ensure!(
-                    opened.payload.len() == 40,
-                    "unexpected server Finished message length {}",
-                    opened.payload.len()
-                );
-                ensure!(
-                    opened.payload[0] == HANDSHAKE_FINISHED
-                        && opened.payload[1..4] == [0x00, 0x00, 0x24],
-                    "unexpected server Finished header {}",
-                    hex::encode(&opened.payload[..4])
-                );
-                ensure!(
-                    opened.payload[4..40] == expected_server_finished[..],
-                    "server Finished verify_data mismatch"
-                );
-                server_finished_verified = true;
-            }
-            RECORD_APPLICATION_DATA => {
-                ensure!(
-                    activated,
-                    "encrypted app-data arrived before ChangeCipherSpec"
-                );
-                let opened = read_cipher
-                    .open(record.raw)
-                    .context("post-handshake app-data record open failed")?;
-                post_handshake_app_data.push(opened.payload);
-            }
-            RECORD_ALERT => {
-                bail!("server sent TLS alert: {}", hex::encode(record.payload));
-            }
-            other => bail!("unexpected record type 0x{other:02x} in server flight2"),
-        }
-    }
-    ensure!(activated, "server flight2 missing ChangeCipherSpec");
-    ensure!(
-        server_finished_verified,
-        "server flight2 missing valid Finished message"
-    );
-    println!(
-        "  server Finished verified strictly ({} post-handshake app-data record(s))",
-        post_handshake_app_data.len()
-    );
+    let (read_cipher, post_handshake_app_data) = finish_handshake(
+        device,
+        &keys,
+        &expected_server_finished,
+        verbose,
+    )?;
 
     Ok(HandshakeResult {
         client_random,
@@ -655,7 +742,9 @@ impl Session {
             .device
             .read_reply(&mut buf)
             .context("TLS app-data reply read failed")?;
-        let raw = &buf[..n];
+        let raw = buf
+            .get(..n)
+            .context("TLS app-data reply length exceeds buffer")?;
         let mut payload = Vec::new();
         for record in split_records(raw).context("failed to split TLS app-data reply")? {
             match record.typ {
@@ -681,12 +770,7 @@ impl Session {
     }
 }
 
-/// Execute the cold-init sequence and mutual RSA TLS handshake.
-pub fn initialize(options: InitOptions) -> Result<Session> {
-    validate_patch_image(&options.patch1, PATCH1_EXPECTED_LEN, "patch1.bin")?;
-    validate_patch_image(&options.patch2, PATCH2_EXPECTED_LEN, "patch2.bin")?;
-    let verbose = options.verbose;
-
+fn open_sensor(options: &InitOptions) -> Result<UsbDevice> {
     println!("[init 1/9] opening USB device");
     let device = UsbDevice::open(
         options.vendor_id,
@@ -704,9 +788,16 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
         summary.address,
         summary.port_path()
     );
+    Ok(device)
+}
 
+fn download_patch1_and_probe(
+    device: &UsbDevice,
+    patch1: &[u8],
+    verbose: bool,
+) -> Result<Vec<u8>> {
     println!("[init 2/9] GetVersion (plaintext 0x01)");
-    let (_raw_version_reply, version) = get_version(&device, "initial", verbose)?;
+    let (_raw_version_reply, version) = get_version(device, "initial", verbose)?;
     ensure!(
         version.passes_first_time_fw_check(),
         "unexpected firmware {} (target 0x{:02x}, major {}, minor 0x{:02x}); expected 4.60 ROM",
@@ -738,7 +829,10 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
     let start_len = device
         .read_reply(&mut start_buf)
         .context("GetStartInfo reply failed")?;
-    let start_info = start_buf[..start_len].to_vec();
+    let start_info = start_buf
+        .get(..start_len)
+        .context("GetStartInfo reply length exceeds buffer")?
+        .to_vec();
     ensure_status_ok(&start_info, "GetStartInfo")?;
     ensure!(
         start_info.len() >= 2,
@@ -748,31 +842,31 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
     println!(
         "  GetStartInfo reply: {} bytes (payload {} B)",
         start_info.len(),
-        start_info.len() - 2
+        start_info.len().saturating_sub(2)
     );
     if verbose {
         println!("  start info raw: {}", hex::encode(&start_info));
     }
 
-    println!(
-        "[init 4/9] patch1 download ({} bytes)",
-        options.patch1.len()
-    );
+    println!("[init 4/9] patch1 download ({} bytes)", patch1.len());
     device
-        .write_command(&options.patch1)
+        .write_command(patch1)
         .context("patch1 write failed")?;
     let mut reply_buf = vec![0u8; 256];
     let patch1_reply_len = device
         .read_reply(&mut reply_buf)
         .context("patch1 reply failed")?;
-    let patch1_reply = reply_buf[..patch1_reply_len].to_vec();
+    let patch1_reply = reply_buf
+        .get(..patch1_reply_len)
+        .context("patch1 reply length exceeds buffer")?
+        .to_vec();
     ensure_status_ok(&patch1_reply, "patch1")?;
     if verbose {
         println!("  patch1 reply: {}", hex::encode(&patch1_reply));
     }
 
     println!("[init 5/9] GetVersion after patch1 (expect ver[0x18] == 0x15)");
-    let (_, version_after_patch1) = get_version(&device, "after patch1", verbose)?;
+    let (_, version_after_patch1) = get_version(device, "after patch1", verbose)?;
     ensure!(
         version_after_patch1.feature_byte == 0x15,
         "ver[0x18] after patch1 is 0x{:02x}, expected 0x15 (RSA mode)",
@@ -784,7 +878,13 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
         version_after_patch1.security_mode(),
         version_after_patch1.patch
     );
+    Ok(start_info)
+}
 
+fn load_spi_and_client_key(
+    device: &UsbDevice,
+    verbose: bool,
+) -> Result<(Vec<u8>, SpiStorage, ClientPrivateKey)> {
     println!("[init 6/9] SPI read #1: 0x1f arg2=1 field=0x80 (128 bytes)");
     let spi128_cmd = build_spi_read_command(1, 0x80, &[0x9f])?;
     if verbose {
@@ -801,14 +901,17 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
     let status_len = device
         .read_reply(&mut status_buf)
         .context("SPI read #1 status reply failed")?;
-    ensure_status_ok(&status_buf[..status_len], "SPI read #1")?;
+    let status_reply = status_buf
+        .get(..status_len)
+        .context("SPI read #1 status length exceeds buffer")?;
+    ensure_status_ok(status_reply, "SPI read #1")?;
     let spi128 = device
         .read_fp_exact(128)
         .context("SPI read #1 EP 0x82 failed")?;
     println!(
         "  SPI128 received: {} bytes (first bytes {})",
         spi128.len(),
-        hex::encode(&spi128[..spi128.len().min(8)])
+        hex::encode(spi128.get(..spi128.len().min(8)).unwrap_or_default())
     );
     // The vendor init work-item paces consecutive SPI bulk reads (~12 ms in
     // the live trace); issuing 0x1f back-to-back stalls EP 0x81.
@@ -829,7 +932,10 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
     let status_len = device
         .read_reply(&mut status_buf)
         .context("SPI read #2 status reply failed")?;
-    ensure_status_ok(&status_buf[..status_len], "SPI read #2")?;
+    let status_reply = status_buf
+        .get(..status_len)
+        .context("SPI read #2 status length exceeds buffer")?;
+    ensure_status_ok(status_reply, "SPI read #2")?;
     let spi4096 = device
         .read_fp_exact(4096)
         .context("SPI read #2 EP 0x82 failed")?;
@@ -853,6 +959,18 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
         "  partition 0xd: CRC32 OK, decrypted {} bytes, client RSA key p*q==n OK",
         client_key_plaintext.len()
     );
+    Ok((spi128, storage, client_key))
+}
+
+/// Execute the cold-init sequence and mutual RSA TLS handshake.
+pub fn initialize(options: &InitOptions) -> Result<Session> {
+    validate_patch_image(&options.patch1, PATCH1_EXPECTED_LEN, "patch1.bin")?;
+    validate_patch_image(&options.patch2, PATCH2_EXPECTED_LEN, "patch2.bin")?;
+    let verbose = options.verbose;
+
+    let device = open_sensor(options)?;
+    let start_info = download_patch1_and_probe(&device, &options.patch1, verbose)?;
+    let (spi128, storage, client_key) = load_spi_and_client_key(&device, verbose)?;
     storage.require(0x0a, 0x100)?;
     storage.require(0x0b, 0x100)?;
     storage.require(0x0c, 0x100)?;
@@ -864,10 +982,14 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
     device
         .write_command(&options.patch2)
         .context("patch2 write failed")?;
+    let mut reply_buf = vec![0u8; 256];
     let patch2_reply_len = device
         .read_reply(&mut reply_buf)
         .context("patch2 reply failed")?;
-    let patch2_reply = reply_buf[..patch2_reply_len].to_vec();
+    let patch2_reply = reply_buf
+        .get(..patch2_reply_len)
+        .context("patch2 reply length exceeds buffer")?
+        .to_vec();
     ensure_status_ok(&patch2_reply, "patch2")?;
     let patch2_parsed =
         protocol::parse_reply(&patch2_reply).context("patch2 reply parse failed")?;
@@ -879,15 +1001,15 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
     );
     let (raw_after_patch2, version_after_patch2) = get_version(&device, "after patch2", verbose)?;
     ensure!(
-        raw_after_patch2.len() > 37 && raw_after_patch2[17] == 0x07 && raw_after_patch2[37] == 0x15,
+        raw_after_patch2.get(17) == Some(&0x07) && raw_after_patch2.get(37) == Some(&0x15),
         "unexpected GetVersion after patch2: raw[17]=0x{:02x} (expected 0x07), raw[37]=0x{:02x} (expected 0x15)",
         raw_after_patch2.get(17).copied().unwrap_or(0),
         raw_after_patch2.get(37).copied().unwrap_or(0)
     );
     println!(
         "  after patch2: raw[17]=0x{:02x}, raw[37]=0x{:02x}, firmware {}, patch 0x{:02x}",
-        raw_after_patch2[17],
-        raw_after_patch2[37],
+        raw_after_patch2.get(17).copied().unwrap_or(0),
+        raw_after_patch2.get(37).copied().unwrap_or(0),
         version_after_patch2.firmware_version_string(),
         version_after_patch2.patch
     );
@@ -918,27 +1040,55 @@ pub fn initialize(options: InitOptions) -> Result<Session> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn builds_exact_spi_read_commands() {
-        let cmd1 = build_spi_read_command(1, 0x80, &[0x9f]).unwrap();
-        assert_eq!(cmd1.len(), 116);
-        assert_eq!(hex::encode(&cmd1[..9]), "1f0100000080000000");
-        assert_eq!(cmd1[115], 0x9f);
-        assert!(cmd1[9..115].iter().all(|&b| b == 0));
+    fn put(buf: &mut [u8], offset: usize, data: &[u8]) {
+        if let Some(end) = offset.checked_add(data.len()) {
+            if let Some(dst) = buf.get_mut(offset..end) {
+                dst.copy_from_slice(data);
+            }
+        }
+    }
 
-        let cmd2 = build_spi_read_command(5, 0x1000, &[0x0b, 0x00, 0x10, 0x00, 0x00]).unwrap();
-        assert_eq!(cmd2.len(), 120);
-        assert_eq!(hex::encode(&cmd2[..9]), "1f0500000000100000");
-        assert_eq!(&cmd2[115..120], &[0x0b, 0x00, 0x10, 0x00, 0x00]);
-        assert!(cmd2[9..115].iter().all(|&b| b == 0));
-
-        assert!(build_spi_read_command(2, 0, &[0]).is_err());
+    fn put_byte(buf: &mut [u8], offset: usize, value: u8) {
+        if let Some(slot) = buf.get_mut(offset) {
+            *slot = value;
+        }
     }
 
     #[test]
-    fn parses_eat_records_and_extracts_dump_slices() {
+    fn builds_exact_spi_read_commands() -> anyhow::Result<()> {
+        let cmd1 = build_spi_read_command(1, 0x80, &[0x9f])?;
+        assert_eq!(cmd1.len(), 116);
+        assert_eq!(
+            cmd1.get(..9).map(hex::encode),
+            Some("1f0100000080000000".to_string())
+        );
+        assert_eq!(cmd1.get(115), Some(&0x9f));
+        assert!(cmd1
+            .get(9..115)
+            .is_some_and(|slice| slice.iter().all(|&b| b == 0)));
+
+        let cmd2 = build_spi_read_command(5, 0x1000, &[0x0b, 0x00, 0x10, 0x00, 0x00])?;
+        assert_eq!(cmd2.len(), 120);
+        assert_eq!(
+            cmd2.get(..9).map(hex::encode),
+            Some("1f0500000000100000".to_string())
+        );
+        assert_eq!(
+            cmd2.get(115..120),
+            Some([0x0b, 0x00, 0x10, 0x00, 0x00].as_slice())
+        );
+        assert!(cmd2
+            .get(9..115)
+            .is_some_and(|slice| slice.iter().all(|&b| b == 0)));
+
+        assert!(build_spi_read_command(2, 0, &[0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_eat_records_and_extracts_dump_slices() -> anyhow::Result<()> {
         let mut dump = vec![0u8; 4096];
-        dump[..4].copy_from_slice(b"EAT\"");
+        put(&mut dump, 0, b"EAT\"");
         let records = [
             (0x0du8, 0x1100u32, 0x4b6u32),
             (0x0cu8, 0x15b6u32, 0x100u32),
@@ -947,57 +1097,86 @@ mod tests {
         ];
         let mut cursor = 0x0e;
         for (id, offset, length) in records {
-            dump[cursor] = id;
-            dump[cursor + 1..cursor + 5].copy_from_slice(&offset.to_le_bytes());
-            dump[cursor + 5..cursor + 9].copy_from_slice(&length.to_le_bytes());
-            dump[cursor + 9] = 0xff;
-            cursor += 10;
+            put_byte(&mut dump, cursor, id);
+            put(&mut dump, cursor.saturating_add(1), &offset.to_le_bytes());
+            put(&mut dump, cursor.saturating_add(5), &length.to_le_bytes());
+            put_byte(&mut dump, cursor.saturating_add(9), 0xff);
+            cursor = cursor.saturating_add(10);
         }
-        dump[cursor] = 0xff;
-        let storage = SpiStorage::parse_eat(&dump).unwrap();
+        put_byte(&mut dump, cursor, 0xff);
+        let storage = SpiStorage::parse_eat(&dump)?;
         assert_eq!(storage.entries.len(), 4);
-        assert_eq!(storage.require(0x0d, 0x4b6).unwrap().len(), 0x4b6);
-        assert_eq!(storage.get(0x0c).unwrap().len(), 0x100);
+        assert_eq!(storage.require(0x0d, 0x4b6)?.len(), 0x4b6);
+        assert_eq!(
+            storage
+                .get(0x0c)
+                .ok_or_else(|| anyhow!("missing EAT item 0x0c"))?
+                .len(),
+            0x100
+        );
         assert!(storage.get(0x0a).is_some());
         assert!(storage.require(0x0f, 1).is_err());
 
         let mut bad = dump.clone();
-        bad[0] = 0;
+        put_byte(&mut bad, 0, 0);
         assert!(SpiStorage::parse_eat(&bad).is_err());
+        Ok(())
     }
 
     #[test]
-    fn builds_client_hello_and_handshake_headers() {
+    fn builds_client_hello_and_handshake_headers() -> anyhow::Result<()> {
         let random = [0x11u8; 32];
-        let (message, record) = build_client_hello(&random, true).unwrap();
+        let (message, record) = build_client_hello(&random, true)?;
         assert_eq!(message.len(), 55);
-        assert_eq!(hex::encode(&message[..7]), "01000033030011");
-        assert_eq!(record.len(), 60);
-        assert_eq!(hex::encode(&record[..5]), "1603000037");
-        assert_eq!(&record[5..], &message[..]);
-        let wire = wrap_handshake_transport(&record).unwrap();
-        assert_eq!(hex::encode(&wire[..3]), "113c00");
-
-        let cert = build_certificate_message(&[0x22u8; 0x100]).unwrap();
-        assert_eq!(cert.len(), 274);
-        assert_eq!(hex::encode(&cert[..4]), "0b00010e");
         assert_eq!(
-            &cert[4..18],
-            &[0x00, 0x01, 0x15, 0x00, 0x01, 0x08, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00]
+            message.get(..7).map(hex::encode),
+            Some("01000033030011".to_string())
+        );
+        assert_eq!(record.len(), 60);
+        assert_eq!(
+            record.get(..5).map(hex::encode),
+            Some("1603000037".to_string())
+        );
+        assert_eq!(record.get(5..), Some(message.as_slice()));
+        let wire = wrap_handshake_transport(&record)?;
+        assert_eq!(
+            wire.get(..3).map(hex::encode),
+            Some("113c00".to_string())
         );
 
-        let cke = handshake_message(HANDSHAKE_CLIENT_KEY_EXCHANGE, &[0x33u8; 256]).unwrap();
+        let cert = build_certificate_message(&[0x22u8; 0x100])?;
+        assert_eq!(cert.len(), 274);
+        assert_eq!(
+            cert.get(..4).map(hex::encode),
+            Some("0b00010e".to_string())
+        );
+        assert_eq!(
+            cert.get(4..18),
+            Some(
+                [0x00, 0x01, 0x15, 0x00, 0x01, 0x08, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00]
+                    .as_slice()
+            )
+        );
+
+        let cke = handshake_message(HANDSHAKE_CLIENT_KEY_EXCHANGE, &[0x33u8; 256])?;
         assert_eq!(cke.len(), 260);
-        assert_eq!(hex::encode(&cke[..4]), "10000100");
-        let cv = handshake_message(HANDSHAKE_CERTIFICATE_VERIFY, &[0x44u8; 256]).unwrap();
+        assert_eq!(
+            cke.get(..4).map(hex::encode),
+            Some("10000100".to_string())
+        );
+        let cv = handshake_message(HANDSHAKE_CERTIFICATE_VERIFY, &[0x44u8; 256])?;
         assert_eq!(cv.len(), 260);
-        assert_eq!(hex::encode(&cv[..4]), "0f000100");
+        assert_eq!(
+            cv.get(..4).map(hex::encode),
+            Some("0f000100".to_string())
+        );
+        Ok(())
     }
 
     #[test]
-    fn parses_server_flight_and_transcript() {
+    fn parses_server_flight_and_transcript() -> anyhow::Result<()> {
         let client_random = [0x55u8; 32];
-        let (hello_message, _) = build_client_hello(&client_random, true).unwrap();
+        let (hello_message, _) = build_client_hello(&client_random, true)?;
         let server_random = [0x66u8; 32];
 
         let mut sh_body = Vec::new();
@@ -1007,19 +1186,20 @@ mod tests {
         sh_body.extend_from_slice(b"FALCSSL");
         sh_body.extend_from_slice(&0x0044u16.to_be_bytes());
         sh_body.push(0);
-        let sh = handshake_message(HANDSHAKE_SERVER_HELLO, &sh_body).unwrap();
-        let cr = handshake_message(HANDSHAKE_CERTIFICATE_REQUEST, &[1, 1, 0, 0]).unwrap();
-        let shd = handshake_message(HANDSHAKE_SERVER_HELLO_DONE, &[]).unwrap();
+        let sh = handshake_message(HANDSHAKE_SERVER_HELLO, &sh_body)?;
+        let cr = handshake_message(HANDSHAKE_CERTIFICATE_REQUEST, &[1, 1, 0, 0])?;
+        let shd = handshake_message(HANDSHAKE_SERVER_HELLO_DONE, &[])?;
         let mut stream = Vec::new();
         stream.extend_from_slice(&sh);
         stream.extend_from_slice(&cr);
         stream.extend_from_slice(&shd);
-        let record = plaintext_record(RECORD_HANDSHAKE, &stream).unwrap();
+        let record = plaintext_record(RECORD_HANDSHAKE, &stream)?;
 
-        let info = process_server_flight(&record, &hello_message).unwrap();
+        let info = process_server_flight(&record, &hello_message)?;
         assert_eq!(info.server_random, server_random);
         assert_eq!(info.cipher_suite, 0x0044);
         assert_eq!(info.key_len, 32);
         assert_eq!(info.transcript.len(), hello_message.len() + stream.len());
+        Ok(())
     }
 }

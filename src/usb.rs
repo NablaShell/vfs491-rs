@@ -204,14 +204,42 @@ fn collect_summary(device: &Device<rusb::Context>) -> Result<DeviceSummary> {
         speed: device.speed(),
         vendor_id: descriptor.vendor_id(),
         product_id: descriptor.product_id(),
-        bcd_device: ((device_version.major() as u16) << 8)
-            | ((device_version.minor() as u16) << 4)
-            | (device_version.sub_minor() as u16),
+        bcd_device: (u16::from(device_version.major()) << 8)
+            | (u16::from(device_version.minor()) << 4)
+            | u16::from(device_version.sub_minor()),
         class_code: descriptor.class_code(),
         sub_class_code: descriptor.sub_class_code(),
         protocol_code: descriptor.protocol_code(),
         interfaces,
     })
+}
+
+fn configure_interface(handle: &DeviceHandle<rusb::Context>) -> Result<()> {
+    // libusb backend support for auto-detach varies; explicit detach below
+    // covers Linux usbfs when a kernel driver (e.g. usbhid) is bound.
+    let _ = handle.set_auto_detach_kernel_driver(true);
+    if handle.kernel_driver_active(INTERFACE).unwrap_or(false) {
+        handle
+            .detach_kernel_driver(INTERFACE)
+            .with_context(|| format!("failed to detach kernel driver from interface {INTERFACE}"))?;
+    }
+
+    let active_configuration = handle.active_configuration().unwrap_or(0);
+    if active_configuration != CONFIGURATION {
+        handle
+            .set_active_configuration(CONFIGURATION)
+            .with_context(|| format!("failed to set configuration {CONFIGURATION}"))?;
+    }
+
+    handle
+        .claim_interface(INTERFACE)
+        .with_context(|| format!("failed to claim interface {INTERFACE}"))?;
+    handle
+        .set_alternate_setting(INTERFACE, ALT_SETTING)
+        .with_context(|| {
+            format!("failed to set alternate setting {ALT_SETTING} on interface {INTERFACE}")
+        })?;
+    Ok(())
 }
 
 /// Opened VFS491 command channel (interface 0, alternate setting 0).
@@ -305,10 +333,8 @@ impl UsbDevice {
 
         let handle = device.open().map_err(|err| match err {
             rusb::Error::Access => anyhow::anyhow!(
-                "insufficient permissions to open {:04x}:{:04x}; \
-                 install a udev rule or run with elevated privileges",
-                vendor_id,
-                product_id
+                "insufficient permissions to open {vendor_id:04x}:{product_id:04x}; \
+                 install a udev rule or run with elevated privileges"
             ),
             other => anyhow::anyhow!("failed to open USB device: {other}"),
         })?;
@@ -321,30 +347,7 @@ impl UsbDevice {
 
         let summary = collect_summary(&device)?;
 
-        // libusb backend support for auto-detach varies; explicit detach below
-        // covers Linux usbfs when a kernel driver (e.g. usbhid) is bound.
-        let _ = handle.set_auto_detach_kernel_driver(true);
-        if handle.kernel_driver_active(INTERFACE).unwrap_or(false) {
-            handle.detach_kernel_driver(INTERFACE).with_context(|| {
-                format!("failed to detach kernel driver from interface {INTERFACE}")
-            })?;
-        }
-
-        let active_configuration = handle.active_configuration().unwrap_or(0);
-        if active_configuration != CONFIGURATION {
-            handle
-                .set_active_configuration(CONFIGURATION)
-                .with_context(|| format!("failed to set configuration {CONFIGURATION}"))?;
-        }
-
-        handle
-            .claim_interface(INTERFACE)
-            .with_context(|| format!("failed to claim interface {INTERFACE}"))?;
-        handle
-            .set_alternate_setting(INTERFACE, ALT_SETTING)
-            .with_context(|| {
-                format!("failed to set alternate setting {ALT_SETTING} on interface {INTERFACE}")
-            })?;
+        configure_interface(&handle)?;
 
         Ok(Self { handle, summary })
     }
@@ -472,8 +475,14 @@ impl UsbDevice {
         let mut out = vec![0u8; len];
         let mut offset = 0usize;
         while offset < len {
-            let chunk_len = (len - offset).min(FP_READ_CHUNK);
-            let buf = &mut out[offset..offset + chunk_len];
+            let remaining = len.checked_sub(offset).context("fingerprint offset overflow")?;
+            let chunk_len = remaining.min(FP_READ_CHUNK);
+            let end = offset
+                .checked_add(chunk_len)
+                .context("fingerprint chunk end overflow")?;
+            let buf = out
+                .get_mut(offset..end)
+                .context("fingerprint chunk range out of bounds")?;
             let read = match self.handle.read_bulk(EP_FP_IN, buf, TIMEOUT_FP_IN) {
                 Ok(n) => n,
                 Err(rusb::Error::Pipe) => {
@@ -501,7 +510,9 @@ impl UsbDevice {
             if read == 0 {
                 bail!("no data on EP 0x{EP_FP_IN:02x} at offset {offset}/{len} (vendor status 2)");
             }
-            offset += read;
+            offset = offset
+                .checked_add(read)
+                .context("fingerprint byte count overflow")?;
         }
         Ok(out)
     }

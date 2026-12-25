@@ -71,9 +71,21 @@ pub fn parse_reply(raw: &[u8]) -> Result<Reply<'_>, ProtocolError> {
             need: 2,
         });
     }
+    let status_bytes: [u8; 2] = raw
+        .get(..2)
+        .ok_or(ProtocolError::ReplyTooShort {
+            got: raw.len(),
+            need: 2,
+        })?
+        .try_into()
+        .map_err(|_| ProtocolError::ReplyTooShort {
+            got: raw.len(),
+            need: 2,
+        })?;
+    let payload = raw.get(2..).unwrap_or(&[]);
     Ok(Reply {
-        status: Some(u16::from_le_bytes([raw[0], raw[1]])),
-        payload: &raw[2..],
+        status: Some(u16::from_le_bytes(status_bytes)),
+        payload,
     })
 }
 
@@ -81,27 +93,23 @@ pub fn parse_reply(raw: &[u8]) -> Result<Reply<'_>, ProtocolError> {
 /// (see `03_capture_protocol.md`, section 1.2).
 pub fn sensor_status_internal_error(status: u16) -> u32 {
     match status {
-        0x0000 => 0,
-        0x0401 => 0x2a,
-        0x0402 => 0x2e,
-        0x0403 => 0x2c,
+        0x0000 | 0x0412 => 0,
+        0x0401 | 0x0491 => 0x2a,
+        0x0402 | 0x0450 => 0x2e,
+        0x0403 | 0x0408 => 0x2c,
         0x0404 => 0x172,
         0x0405 => 0x2b,
         0x0406 => 0x31,
         0x0407 => 0x2f,
-        0x0408 => 0x2c,
-        0x0412 => 0,
         0x042b => 0x185,
         0x0430 => 0x16d,
         0x0431 => 0x17c,
         0x044f => 0x175,
-        0x0450 => 0x2e,
         0x0451 => 0x16e,
         0x0452 => 0x16f,
         0x0457 => 0x170,
         0x0466 => 0x17d,
         0x0469 => 0x200,
-        0x0491 => 0x2a,
         other if other & 0x0400 != 0 => 0x34,
         _ => 0,
     }
@@ -215,6 +223,29 @@ pub struct VersionInfo {
     pub payload_len: usize,
 }
 
+fn payload_range(payload: &[u8], offset: usize, len: usize) -> Result<&[u8], ProtocolError> {
+    let end = offset
+        .checked_add(len)
+        .ok_or(ProtocolError::VersionPayloadTooShort {
+            got: payload.len(),
+            need: usize::MAX,
+        })?;
+    payload
+        .get(offset..end)
+        .ok_or(ProtocolError::VersionPayloadTooShort {
+            got: payload.len(),
+            need: end,
+        })
+}
+
+fn payload_array<const N: usize>(payload: &[u8], offset: usize) -> Result<[u8; N], ProtocolError> {
+    let bytes = payload_range(payload, offset, N)?;
+    bytes.try_into().map_err(|_| ProtocolError::VersionPayloadTooShort {
+        got: payload.len(),
+        need: offset.saturating_add(N),
+    })
+}
+
 impl VersionInfo {
     /// Parse the `ver` fields from a `GetVersion` payload.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtocolError> {
@@ -225,34 +256,36 @@ impl VersionInfo {
             });
         }
 
-        let u16_at = |offset: usize| u16::from_le_bytes([payload[offset], payload[offset + 1]]);
-        let u32_at = |offset: usize| {
-            u32::from_le_bytes([
-                payload[offset],
-                payload[offset + 1],
-                payload[offset + 2],
-                payload[offset + 3],
-            ])
+        let u8_at = |offset: usize| -> Result<u8, ProtocolError> {
+            let [byte] = payload_array::<1>(payload, offset)?;
+            Ok(byte)
+        };
+        let u16_at = |offset: usize| -> Result<u16, ProtocolError> {
+            Ok(u16::from_le_bytes(payload_array::<2>(payload, offset)?))
+        };
+        let u32_at = |offset: usize| -> Result<u32, ProtocolError> {
+            Ok(u32::from_le_bytes(payload_array::<4>(payload, offset)?))
         };
 
         let mut serial = [0u8; 6];
-        serial.copy_from_slice(&payload[0x10..0x16]);
+        serial.copy_from_slice(payload_range(payload, 0x10, 6)?);
+        let security_bytes = payload_array::<2>(payload, 0x16)?;
 
         Ok(Self {
-            build_time: u32_at(0x00),
-            build_number: u32_at(0x04),
-            fw_major: payload[0x08],
-            fw_minor: payload[0x09],
-            target: payload[0x0a],
-            product: payload[0x0b],
-            silicon_revision: payload[0x0c],
-            formal_release: payload[0x0d],
-            platform: payload[0x0e],
-            patch: payload[0x0f],
+            build_time: u32_at(0x00)?,
+            build_number: u32_at(0x04)?,
+            fw_major: u8_at(0x08)?,
+            fw_minor: u8_at(0x09)?,
+            target: u8_at(0x0a)?,
+            product: u8_at(0x0b)?,
+            silicon_revision: u8_at(0x0c)?,
+            formal_release: u8_at(0x0d)?,
+            platform: u8_at(0x0e)?,
+            patch: u8_at(0x0f)?,
             serial,
-            security_bytes: [payload[0x16], payload[0x17]],
-            feature_byte: payload[0x23],
-            patch_signature: u16_at(0x20),
+            security_bytes,
+            feature_byte: u8_at(0x23)?,
+            patch_signature: u16_at(0x20)?,
             payload_len: payload.len(),
         })
     }
@@ -293,23 +326,32 @@ impl VersionInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
+
+    fn put(buf: &mut [u8], offset: usize, data: &[u8]) {
+        if let Some(end) = offset.checked_add(data.len()) {
+            if let Some(dst) = buf.get_mut(offset..end) {
+                dst.copy_from_slice(data);
+            }
+        }
+    }
 
     fn sample_get_version_reply(feature_byte: u8) -> Vec<u8> {
         let mut payload = vec![0u8; VERSION_PAYLOAD_LEN];
-        payload[0x00..0x04].copy_from_slice(&0x4d52_ef1au32.to_le_bytes());
-        payload[0x04..0x08].copy_from_slice(&1234u32.to_le_bytes());
-        payload[0x08] = 4;
-        payload[0x09] = 0x3c;
-        payload[0x0a] = 1;
-        payload[0x0b] = 3;
-        payload[0x0c] = 0;
-        payload[0x0d] = 1;
-        payload[0x0e] = 0x0b;
-        payload[0x0f] = 0;
-        payload[0x10..0x16].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
-        payload[0x16..0x18].copy_from_slice(&[0x01, 0x30]);
-        payload[0x20..0x22].copy_from_slice(&0x1234u16.to_le_bytes());
-        payload[0x23] = feature_byte;
+        put(&mut payload, 0x00, &0x4d52_ef1au32.to_le_bytes());
+        put(&mut payload, 0x04, &1234u32.to_le_bytes());
+        put(&mut payload, 0x08, &[4]);
+        put(&mut payload, 0x09, &[0x3c]);
+        put(&mut payload, 0x0a, &[1]);
+        put(&mut payload, 0x0b, &[3]);
+        put(&mut payload, 0x0c, &[0]);
+        put(&mut payload, 0x0d, &[1]);
+        put(&mut payload, 0x0e, &[0x0b]);
+        put(&mut payload, 0x0f, &[0]);
+        put(&mut payload, 0x10, &[1, 2, 3, 4, 5, 6]);
+        put(&mut payload, 0x16, &[0x01, 0x30]);
+        put(&mut payload, 0x20, &0x1234u16.to_le_bytes());
+        put(&mut payload, 0x23, &[feature_byte]);
 
         let mut raw = vec![0x00, 0x00];
         raw.extend_from_slice(&payload);
@@ -317,15 +359,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_normal_status_prefixed_get_version_reply() {
+    fn parses_normal_status_prefixed_get_version_reply() -> Result<()> {
         let raw = sample_get_version_reply(0x05);
         assert_eq!(raw.len(), GET_VERSION_REPLY_LEN);
 
-        let reply = parse_reply(&raw).unwrap();
+        let reply = parse_reply(&raw)?;
         assert_eq!(reply.status, Some(0));
         assert_eq!(reply.payload.len(), VERSION_PAYLOAD_LEN);
 
-        let version = VersionInfo::from_payload(reply.payload).unwrap();
+        let version = VersionInfo::from_payload(reply.payload)?;
         assert_eq!(version.build_time, 0x4d52_ef1a);
         assert_eq!(version.build_number, 1234);
         assert_eq!(version.firmware_version_string(), "04.60.00.1234");
@@ -336,19 +378,21 @@ mod tests {
         assert_eq!(version.patch_signature, 0x1234);
         assert_eq!(version.security_mode(), SecurityMode::Rsa);
         assert!(version.passes_first_time_fw_check());
+        Ok(())
     }
 
     #[test]
-    fn parses_payload_only_reply_marker() {
+    fn parses_payload_only_reply_marker() -> Result<()> {
         let mut raw = vec![0x11];
         raw.extend_from_slice(&[0xaa, 0xbb]);
-        let reply = parse_reply(&raw).unwrap();
+        let reply = parse_reply(&raw)?;
         assert_eq!(reply.status, None);
-        assert_eq!(reply.payload, &raw[..]);
+        assert_eq!(reply.payload, raw.as_slice());
 
         let mut raw_d = vec![0x44];
         raw_d.extend_from_slice(&[0xcc]);
-        assert_eq!(parse_reply(&raw_d).unwrap().status, None);
+        assert_eq!(parse_reply(&raw_d)?.status, None);
+        Ok(())
     }
 
     #[test]
@@ -369,28 +413,37 @@ mod tests {
                 size: 0x4e000
             })
         );
-        assert_eq!(efi_resource_for(0x3c04, 0x003f).unwrap().id, 0x6e);
-        assert_eq!(efi_resource_for(0x1504, 0x003d).unwrap().id, 0x64);
-        assert_eq!(efi_resource_for(0x2804, 0x003d).unwrap().id, 0x66);
+        assert!(matches!(
+            efi_resource_for(0x3c04, 0x003f),
+            Some(EfiResource { id: 0x6e, .. })
+        ));
+        assert!(matches!(
+            efi_resource_for(0x1504, 0x003d),
+            Some(EfiResource { id: 0x64, .. })
+        ));
+        assert!(matches!(
+            efi_resource_for(0x2804, 0x003d),
+            Some(EfiResource { id: 0x66, .. })
+        ));
         assert_eq!(efi_resource_for(0x1234, 0x003d), None);
     }
 
     #[test]
-    fn reports_sensor_status_and_short_payloads() {
-        let reply = parse_reply(&[0x04, 0x04]).unwrap();
+    fn reports_sensor_status_and_short_payloads() -> Result<()> {
+        let reply = parse_reply(&[0x04, 0x04])?;
         assert_eq!(reply.status, Some(0x0404));
         assert_eq!(sensor_status_internal_error(0x0404), 0x172);
         assert_eq!(sensor_status_internal_error(0x0000), 0);
         assert_eq!(sensor_status_internal_error(0x04ff), 0x34);
 
-        let err = VersionInfo::from_payload(&[0u8; 4]).unwrap_err();
         assert_eq!(
-            err,
-            ProtocolError::VersionPayloadTooShort { got: 4, need: 0x24 }
+            VersionInfo::from_payload(&[0u8; 4]).err(),
+            Some(ProtocolError::VersionPayloadTooShort { got: 4, need: 0x24 })
         );
         assert_eq!(
-            parse_reply(&[]).unwrap_err(),
-            ProtocolError::ReplyTooShort { got: 0, need: 2 }
+            parse_reply(&[]).err(),
+            Some(ProtocolError::ReplyTooShort { got: 0, need: 2 })
         );
+        Ok(())
     }
 }

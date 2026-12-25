@@ -27,13 +27,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Probe USB descriptors and plaintext GetVersion (Milestone 1)
+    /// Probe USB descriptors and plaintext `GetVersion` (Milestone 1)
     Probe(ProbeArgs),
-    /// Cold init and custom SSLv3 handshake (Milestone 2)
+    /// Cold init and custom `SSLv3` handshake (Milestone 2)
     Init(InitArgs),
     /// Capture a swipe and write a 200x300 grayscale PGM (Milestone 3)
     CapturePgm(CapturePgmArgs),
-    /// Run the libfprint 2 virtual_image daemon (Milestone 4)
+    /// Run the libfprint 2 `virtual_image` daemon (Milestone 4)
     Daemon(DaemonArgs),
 }
 
@@ -86,7 +86,7 @@ struct InitArgs {
 
 #[derive(Debug, Args)]
 struct CapturePgmArgs {
-    /// Directory containing externally extracted patch1.bin, patch2.bin and capture/flcn_print*.bin
+    /// Directory containing externally extracted `patch1.bin`, `patch2.bin` and `capture/flcn_print*.bin`
     #[arg(long, value_name = "DIR")]
     assets_dir: Option<PathBuf>,
     /// Output PGM path
@@ -97,16 +97,16 @@ struct CapturePgmArgs {
         default_value = "fingerprint.pgm"
     )]
     output: PathBuf,
-    /// Override print-config blob (flcn_print*.bin); defaults to the VFS491 asset in --assets-dir
+    /// Override print-config blob (`flcn_print*.bin`); defaults to the VFS491 asset in `--assets-dir`
     #[arg(long, value_name = "FILE")]
     print_config: Option<PathBuf>,
     /// Total timeout in seconds while waiting for touch and EP 0x82 data
     #[arg(long, default_value_t = 15, value_name = "SEC")]
     timeout: u64,
-    /// Override GetFingerprint param8 (frame stride in bytes, hex)
+    /// Override `GetFingerprint` param8 (frame stride in bytes, hex)
     #[arg(long, value_name = "HEX", value_parser = parse_hex_u16)]
     param8: Option<u16>,
-    /// Override GetFingerprint mode (scanline/frame count, hex)
+    /// Override `GetFingerprint` mode (scanline/frame count, hex)
     #[arg(long, value_name = "HEX", value_parser = parse_hex_u16)]
     mode: Option<u16>,
     /// Force runtime fingerprint encryption (capture flag 0x4 + security blob)
@@ -134,10 +134,10 @@ struct DaemonArgs {
     /// Directory containing patch1.bin, patch2.bin and capture/ assets
     #[arg(long, value_name = "DIR")]
     assets_dir: Option<PathBuf>,
-    /// Override print-config blob (flcn_print*.bin)
+    /// Override print-config blob (`flcn_print*.bin`)
     #[arg(long, value_name = "FILE")]
     print_config: Option<PathBuf>,
-    /// libfprint virtual_image Unix socket (must match FP_VIRTUAL_IMAGE in fprintd)
+    /// libfprint `virtual_image` Unix socket (must match `FP_VIRTUAL_IMAGE` in fprintd)
     #[arg(
         long,
         value_name = "PATH",
@@ -199,15 +199,15 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Probe(args) => run_probe(args),
-        Command::Init(args) => run_init(args),
-        Command::CapturePgm(args) => run_capture_pgm(args),
+        Command::Probe(args) => run_probe(&args),
+        Command::Init(args) => run_init(&args),
+        Command::CapturePgm(args) => run_capture_pgm(&args),
         Command::Daemon(args) => run_daemon(args),
     }
 }
 
 fn run_daemon(args: DaemonArgs) -> Result<()> {
-    daemon::run(daemon::DaemonOptions {
+    daemon::run(&daemon::DaemonOptions {
         assets_dir: args.assets_dir,
         print_config: args.print_config,
         socket: args.socket,
@@ -238,8 +238,8 @@ fn resolve_init_assets(args: &InitArgs) -> Result<(PathBuf, PathBuf)> {
     }
 }
 
-fn run_init(args: InitArgs) -> Result<()> {
-    let (patch1_path, patch2_path) = resolve_init_assets(&args)?;
+fn run_init(args: &InitArgs) -> Result<()> {
+    let (patch1_path, patch2_path) = resolve_init_assets(args)?;
     let patch1 = std::fs::read(&patch1_path)
         .with_context(|| format!("failed to read patch1 image {}", patch1_path.display()))?;
     let patch2 = std::fs::read(&patch2_path)
@@ -253,7 +253,7 @@ fn run_init(args: InitArgs) -> Result<()> {
             patch2.len()
         );
     }
-    init::initialize(init::InitOptions {
+    init::initialize(&init::InitOptions {
         vendor_id: args.vid,
         product_id: args.pid,
         bus: args.bus,
@@ -265,7 +265,7 @@ fn run_init(args: InitArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_capture_pgm(args: CapturePgmArgs) -> Result<()> {
+fn run_capture_pgm(args: &CapturePgmArgs) -> Result<()> {
     let assets_dir = args.assets_dir.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
             "provide --assets-dir <dir> containing patch1.bin, patch2.bin and capture/flcn_print*.bin"
@@ -311,7 +311,7 @@ fn run_capture_pgm(args: CapturePgmArgs) -> Result<()> {
         for (index, stage) in capture_stages.iter().enumerate() {
             println!(
                 "  capture stage {}: {} ({} B, param8=0x{:04x}, mode=0x{:04x})",
-                index + 1,
+                index.saturating_add(1),
                 stage.name,
                 stage.data.len(),
                 stage.param8,
@@ -343,7 +343,7 @@ fn run_capture_pgm(args: CapturePgmArgs) -> Result<()> {
             raw_prelude.warmup_command.as_ref().map_or(0, Vec::len)
         );
     }
-    let mut session = init::initialize(init::InitOptions {
+    let mut session = init::initialize(&init::InitOptions {
         vendor_id: args.vid,
         product_id: args.pid,
         bus: args.bus,
@@ -365,11 +365,7 @@ fn run_capture_pgm(args: CapturePgmArgs) -> Result<()> {
     )
 }
 
-fn run_probe(args: ProbeArgs) -> Result<()> {
-    let device = UsbDevice::open(args.vid, args.pid, args.bus, args.address)
-        .context("failed to open sensor")?;
-    let summary = device.summary();
-
+fn print_device_summary(summary: &usb::DeviceSummary, raw_descriptor: &usb::RawDeviceDescriptor) {
     println!("Device");
     println!(
         "  bus / address : {:03} / {:03} (port path {})",
@@ -415,10 +411,6 @@ fn run_probe(args: ProbeArgs) -> Result<()> {
             );
         }
     }
-
-    let raw_descriptor = device
-        .read_raw_device_descriptor()
-        .context("failed to read raw USB device descriptor")?;
     println!("  raw descriptor: {}", hex::encode(raw_descriptor.0));
     println!(
         "  raw fields    : bcdUSB 0x{:04x}, class 0x{:02x}, subclass 0x{:02x}, protocol 0x{:02x}, maxpkt0 {}, VID:PID {:04x}:{:04x}, bcdDevice 0x{:04x}",
@@ -460,61 +452,11 @@ fn run_probe(args: ProbeArgs) -> Result<()> {
          (family 1, bDeviceSubClass 0x{:02x})",
         raw_descriptor.sub_class_code()
     );
+}
 
-    println!();
-    println!("GetVersion");
-    println!(
-        "  request (EP 0x{:02x} OUT): {}",
-        usb::EP_CMD_OUT,
-        hex::encode(GET_VERSION_REQUEST)
-    );
-    device
-        .write_command(&GET_VERSION_REQUEST)
-        .context("GetVersion request failed")?;
-
-    let mut reply_buf = [0u8; GET_VERSION_REPLY_LEN];
-    let reply_len = device
-        .read_reply(&mut reply_buf)
-        .context("GetVersion reply failed")?;
-    let raw_reply = &reply_buf[..reply_len];
-
-    println!(
-        "  reply (EP 0x{:02x} IN)   : {} bytes (expected {})",
-        usb::EP_CMD_IN,
-        raw_reply.len(),
-        GET_VERSION_REPLY_LEN
-    );
-    println!("  raw reply            : {}", hex::encode(raw_reply));
-
-    let reply = protocol::parse_reply(raw_reply).context("failed to parse GetVersion reply")?;
-    match reply.status {
-        Some(status) => println!(
-            "  status               : 0x{status:04x} (internal error 0x{:x})",
-            protocol::sensor_status_internal_error(status)
-        ),
-        None => println!(
-            "  status               : <none; payload-only reply, first byte 0x{:02x}>",
-            raw_reply[0]
-        ),
-    }
-    println!(
-        "  payload ({} bytes)   : {}",
-        reply.payload.len(),
-        hex::encode(reply.payload)
-    );
-
-    if let Some(status) = reply.status {
-        if status != 0 {
-            return Err(protocol::ProtocolError::SensorStatus(status).into());
-        }
-    }
-
-    let version =
-        VersionInfo::from_payload(reply.payload).context("failed to decode GetVersion payload")?;
+fn print_version_report(version: &VersionInfo) {
     let firmware_word = version.firmware_word();
     let security_mode = version.security_mode();
-    let efi_resource = protocol::efi_resource_for(firmware_word, summary.product_id);
-
     println!();
     println!("VersionInfo (TODO: verify all fields on hardware)");
     println!(
@@ -573,7 +515,12 @@ fn run_probe(args: ProbeArgs) -> Result<()> {
         "  ver[0x1a] (patch sig): 0x{:04x} (payload[0x20..0x21])",
         version.patch_signature
     );
+}
 
+fn print_probe_summary(summary: &usb::DeviceSummary, version: &VersionInfo) {
+    let firmware_word = version.firmware_word();
+    let security_mode = version.security_mode();
+    let efi_resource = protocol::efi_resource_for(firmware_word, summary.product_id);
     println!();
     println!("Probe summary (TODO: verify on hardware)");
     println!(
@@ -610,6 +557,72 @@ fn run_probe(args: ProbeArgs) -> Result<()> {
         "  EP 0x82 encryption   : TODO verify on hardware; plaintext capture requires TLS off \
          or capture flag 0x4 clear"
     );
+}
+
+fn run_probe(args: &ProbeArgs) -> Result<()> {
+    let device = UsbDevice::open(args.vid, args.pid, args.bus, args.address)
+        .context("failed to open sensor")?;
+    let summary = device.summary();
+
+    let raw_descriptor = device
+        .read_raw_device_descriptor()
+        .context("failed to read raw USB device descriptor")?;
+    print_device_summary(summary, &raw_descriptor);
+
+    println!();
+    println!("GetVersion");
+    println!(
+        "  request (EP 0x{:02x} OUT): {}",
+        usb::EP_CMD_OUT,
+        hex::encode(GET_VERSION_REQUEST)
+    );
+    device
+        .write_command(&GET_VERSION_REQUEST)
+        .context("GetVersion request failed")?;
+
+    let mut reply_buf = [0u8; GET_VERSION_REPLY_LEN];
+    let reply_len = device
+        .read_reply(&mut reply_buf)
+        .context("GetVersion reply failed")?;
+    let raw_reply = reply_buf
+        .get(..reply_len)
+        .context("GetVersion reply length exceeds buffer")?;
+
+    println!(
+        "  reply (EP 0x{:02x} IN)   : {} bytes (expected {})",
+        usb::EP_CMD_IN,
+        raw_reply.len(),
+        GET_VERSION_REPLY_LEN
+    );
+    println!("  raw reply            : {}", hex::encode(raw_reply));
+
+    let reply = protocol::parse_reply(raw_reply).context("failed to parse GetVersion reply")?;
+    match reply.status {
+        Some(status) => println!(
+            "  status               : 0x{status:04x} (internal error 0x{:x})",
+            protocol::sensor_status_internal_error(status)
+        ),
+        None => println!(
+            "  status               : <none; payload-only reply, first byte 0x{:02x}>",
+            raw_reply.first().copied().unwrap_or_default()
+        ),
+    }
+    println!(
+        "  payload ({} bytes)   : {}",
+        reply.payload.len(),
+        hex::encode(reply.payload)
+    );
+
+    if let Some(status) = reply.status {
+        if status != 0 {
+            return Err(protocol::ProtocolError::SensorStatus(status).into());
+        }
+    }
+
+    let version =
+        VersionInfo::from_payload(reply.payload).context("failed to decode GetVersion payload")?;
+    print_version_report(&version);
+    print_probe_summary(summary, &version);
 
     Ok(())
 }

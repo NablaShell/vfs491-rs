@@ -38,7 +38,7 @@ const MOTION_BLOB: [u8; 12] = [
     0x15, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x28, 0x00, 0x00,
 ];
 
-/// Config-reply TLV included by the vendor's final GetFingerprint command
+/// Config-reply TLV included by the vendor's final `GetFingerprint` command
 /// (`flag 0x10`): id `0x17`, length 0. Requesting it makes the sensor return
 /// the 2404-byte config reply instead of a bare 2-byte status ack.
 const CONFIG_REPLY_BLOB: [u8; 4] = [0x17, 0x00, 0x00, 0x00];
@@ -157,7 +157,10 @@ pub fn load_print_config(
                     path.file_name()
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| {
-                            name.starts_with("flcn_print") && name.ends_with(".bin")
+                            name.starts_with("flcn_print")
+                                && std::path::Path::new(name)
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
                         })
                 })
                 .collect();
@@ -182,25 +185,33 @@ fn load_print_config_path(path: &Path, verbose: bool) -> Result<PrintConfig> {
     // payload (12 bytes for flcn_calebaae8/E16, 8 bytes for
     // flcn_calebbfb0/E17); strip it so the wire body matches the vendor
     // GetFingerprint command.
-    let data = if raw.len() >= 16 && raw[..2] == [0x03, 0x80] {
-        if raw[12..16] == [0x03, 0x00, 0x09, 0x00] {
-            raw[12..].to_vec()
-        } else if raw[8..12] == [0x03, 0x00, 0x09, 0x00] {
-            raw[8..].to_vec()
+    let data = if raw.len() >= 16 && raw.get(..2) == Some([0x03, 0x80].as_slice()) {
+        if raw.get(12..16) == Some([0x03, 0x00, 0x09, 0x00].as_slice()) {
+            raw.get(12..)
+                .context("print config container truncated")?
+                .to_vec()
+        } else if raw.get(8..12) == Some([0x03, 0x00, 0x09, 0x00].as_slice()) {
+            raw.get(8..)
+                .context("print config container truncated")?
+                .to_vec()
         } else {
             raw
         }
-    } else if raw.len() >= 12 && raw[..2] == [0x03, 0x80] && raw[8..12] == [0x03, 0x00, 0x09, 0x00]
+    } else if raw.len() >= 12
+        && raw.get(..2) == Some([0x03, 0x80].as_slice())
+        && raw.get(8..12) == Some([0x03, 0x00, 0x09, 0x00].as_slice())
     {
-        raw[8..].to_vec()
+        raw.get(8..)
+            .context("print config container truncated")?
+            .to_vec()
     } else {
         raw
     };
     ensure!(
-        data.len() >= 12 && data[..4] == [0x03, 0x00, 0x09, 0x00],
+        data.len() >= 12 && data.get(..4) == Some([0x03, 0x00, 0x09, 0x00].as_slice()),
         "{} is not a VFS491 TLV print config blob (starts {})",
         path.display(),
-        hex::encode(&data[..data.len().min(8)])
+        hex::encode(data.get(..data.len().min(8)).unwrap_or_default())
     );
     let (param8, mode) = match data.len() {
         2694 => (0x00d0, 0x0038),
@@ -290,14 +301,26 @@ impl FpSecurityParams {
             _ => 4u8,
         };
         let mut blob = vec![0u8; SECURITY_BLOB_LEN];
-        blob[0..4].copy_from_slice(&SECURITY_BLOB_HEADER);
-        blob[0x04..0x24].copy_from_slice(&key);
-        blob[0x24..0x34].copy_from_slice(&iv);
+        blob.get_mut(0..4)
+            .context("security blob too short for header")?
+            .copy_from_slice(&SECURITY_BLOB_HEADER);
+        blob.get_mut(0x04..0x24)
+            .context("security blob too short for key")?
+            .copy_from_slice(&key);
+        blob.get_mut(0x24..0x34)
+            .context("security blob too short for IV")?
+            .copy_from_slice(&iv);
         // +0x34..0x44: remaining 16 bytes of the vendor's 32-byte IV field
         // (unused by AES-CBC, kept zero), +0x44..0x64 seed (zero).
-        blob[0x68..0x6c].copy_from_slice(&[0x00, 0x03, 0x00, 0x00]);
-        blob[0x6c] = selector;
-        blob[0x6d] = 0x01;
+        blob.get_mut(0x68..0x6c)
+            .context("security blob too short for selector")?
+            .copy_from_slice(&[0x00, 0x03, 0x00, 0x00]);
+        if let Some(slot) = blob.get_mut(0x6c) {
+            *slot = selector;
+        }
+        if let Some(slot) = blob.get_mut(0x6d) {
+            *slot = 0x01;
+        }
         Ok(Self {
             key,
             iv,
@@ -314,7 +337,11 @@ impl FpSecurityParams {
             "encrypted EP 0x82 stream length {} is not a non-zero AES block multiple",
             ciphertext.len()
         );
-        let (plaintext, _) = aes_cbc_decrypt(&self.key[..self.key_len], &self.iv, ciphertext)
+        let key = self
+            .key
+            .get(..self.key_len)
+            .context("fingerprint key length exceeds key buffer")?;
+        let (plaintext, _) = aes_cbc_decrypt(key, &self.iv, ciphertext)
             .context("AES-CBC decrypt of EP 0x82 stream failed")?;
         Ok(plaintext)
     }
@@ -383,10 +410,10 @@ pub fn parse_finger_state(raw: &[u8]) -> Result<(u8, u8)> {
         }
     }
     let data = reply.payload;
-    if data.len() >= 3 && data[0] == 0x05 {
-        Ok((data[1], data[2]))
-    } else if data.len() >= 2 {
-        Ok((data[0], data[1]))
+    if let Some(&[0x05, state, presence, ..]) = data.get(..) {
+        Ok((state, presence))
+    } else if let Some(&[state, presence, ..]) = data.get(..) {
+        Ok((state, presence))
     } else {
         bail!(
             "GetFingerState reply payload too short: {} bytes ({})",
@@ -424,7 +451,7 @@ fn send_tls_command(
         println!(
             "  {label} reply ({} B): {}{}",
             reply.len(),
-            hex::encode(&reply[..preview_len]),
+            hex::encode(reply.get(..preview_len).unwrap_or_default()),
             if reply.len() > preview_len { "..." } else { "" }
         );
     }
@@ -436,9 +463,9 @@ fn send_tls_command(
 /// vendor trace E11/E12), then start `GetFingerprint` (E13).
 fn load_run_patch_prelude(session: &mut Session, run_patch: &[u8], verbose: bool) -> Result<()> {
     ensure!(
-        run_patch.len() > 5 && run_patch[0] == 0x06,
+        run_patch.len() > 5 && run_patch.first() == Some(&0x06),
         "capture run-patch image is invalid (starts {})",
-        hex::encode(&run_patch[..run_patch.len().min(8)])
+        hex::encode(run_patch.get(..run_patch.len().min(8)).unwrap_or_default())
     );
     let reply = send_tls_command(session, &[0x1a], "UnloadPatch", verbose)?;
     check_reply_status(&reply, "UnloadPatch")?;
@@ -480,7 +507,7 @@ fn start_capture(
             command.len(),
             config.name,
             encryption,
-            hex::encode(&command[..preview_len]),
+            hex::encode(command.get(..preview_len).unwrap_or_default()),
             if command.len() > preview_len {
                 "..."
             } else {
@@ -513,13 +540,12 @@ fn abort_fingerprint(session: &mut Session, verbose: bool) -> Result<()> {
 }
 
 fn command_ep82_drain_bytes(command: &[u8]) -> usize {
-    if command.len() >= 5 && command[0] == OPCODE_GET_FINGERPRINT {
-        let param8 = u16::from_le_bytes([command[1], command[2]]) as usize;
-        let mode = u16::from_le_bytes([command[3], command[4]]) as usize;
-        param8.saturating_mul(mode)
-    } else {
-        0
-    }
+    let Some(&[OPCODE_GET_FINGERPRINT, p0, p1, m0, m1, ..]) = command.get(..) else {
+        return 0;
+    };
+    let param8 = usize::from(u16::from_le_bytes([p0, p1]));
+    let mode = usize::from(u16::from_le_bytes([m0, m1]));
+    param8.saturating_mul(mode)
 }
 
 fn drain_fp_bytes(session: &mut Session, mut remaining: usize, label: &str) -> Result<()> {
@@ -527,7 +553,9 @@ fn drain_fp_bytes(session: &mut Session, mut remaining: usize, label: &str) -> R
         return Ok(());
     }
     let mut buf = vec![0u8; usb::FP_READ_CHUNK];
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(8))
+        .context("EP 0x82 drain deadline overflow")?;
     while remaining > 0 {
         let now = Instant::now();
         if now >= deadline {
@@ -537,10 +565,14 @@ fn drain_fp_bytes(session: &mut Session, mut remaining: usize, label: &str) -> R
         let timeout = Duration::from_millis(1000).min(deadline.saturating_duration_since(now));
         match session
             .device
-            .read_fp_timeout(&mut buf[..want], timeout)
+            .read_fp_timeout(
+                buf.get_mut(..want)
+                    .context("EP 0x82 drain buffer out of bounds")?,
+                timeout,
+            )
             .with_context(|| format!("{label}: EP 0x82 drain read failed"))?
         {
-            Some(n) if n > 0 => remaining -= n,
+            Some(n) if n > 0 => remaining = remaining.saturating_sub(n),
             _ => {}
         }
     }
@@ -584,13 +616,15 @@ fn stream_has_swipe_frames(stream: &[u8], security: Option<&FpSecurityParams>) -
             if prefix == stream.len() {
                 stream
             } else {
-                let tail = &stream[prefix..];
+                let Some(tail) = stream.get(prefix..) else {
+                    return false;
+                };
                 if tail.is_empty() || !tail.len().is_multiple_of(16) {
                     return false;
                 }
                 match security.decrypt_stream(tail) {
                     Ok(decrypted) => {
-                        let mut combined = stream[..prefix].to_vec();
+                        let mut combined = stream.get(..prefix).unwrap_or_default().to_vec();
                         combined.extend_from_slice(&decrypted);
                         plain = combined;
                         &plain
@@ -620,7 +654,160 @@ fn expected_stage_bytes(config: &PrintConfig) -> Option<usize> {
     if config.mode == 0 || config.data.is_empty() {
         None
     } else {
-        Some(config.mode as usize * image::SWIPE_FRAME_LEN)
+        usize::from(config.mode).checked_mul(image::SWIPE_FRAME_LEN)
+    }
+}
+
+fn scan_raw_fp_frames(
+    stream: &[u8],
+    first_stage: &PrintConfig,
+    parse_pos: &mut usize,
+    active_frames: &mut usize,
+    inactive_after_active: &mut usize,
+) -> bool {
+    let frame_len = usize::from(first_stage.param8)
+        .max(image::FRAME_HEADER_LEN.saturating_add(200));
+    while (*parse_pos).saturating_add(frame_len) <= stream.len() {
+        let frame_end = (*parse_pos).saturating_add(frame_len);
+        let Some(slice) = stream.get(*parse_pos..frame_end) else {
+            break;
+        };
+        let Ok(header) = image::FrameHeader::parse(slice) else {
+            *parse_pos = (*parse_pos).saturating_add(1);
+            continue;
+        };
+        let active = slice
+            .get(image::FRAME_HEADER_LEN..)
+            .and_then(|payload| image::unpack_line(header, payload).ok())
+            .is_some_and(|row| image::is_active_row(&row));
+        if active {
+            *active_frames = (*active_frames).saturating_add(1);
+            *inactive_after_active = 0;
+            if *active_frames == 1 {
+                println!("Finger swipe data detected — capturing scanlines...");
+            }
+        } else if *active_frames > 0 {
+            *inactive_after_active = (*inactive_after_active).saturating_add(1);
+            if *inactive_after_active >= 200 {
+                println!(
+                    "  swipe capture complete: {} active rows ({} B read)",
+                    *active_frames,
+                    stream.len()
+                );
+                break;
+            }
+        }
+        *parse_pos = frame_end;
+    }
+    *active_frames > 0 && *inactive_after_active >= 200
+}
+
+fn advance_capture_stage(
+    session: &mut Session,
+    stages: &[PrintConfig],
+    security: Option<&FpSecurityParams>,
+    verbose: bool,
+    stage_index: &mut usize,
+    stage_target: &mut Option<usize>,
+    stream_len: usize,
+) -> Result<bool> {
+    let Some(target) = *stage_target else {
+        return Ok(false);
+    };
+    if stream_len < target {
+        return Ok(false);
+    }
+    let next_index = (*stage_index).saturating_add(1);
+    if next_index < stages.len() {
+        let completed = next_index;
+        *stage_index = next_index;
+        let next = stages
+            .get(next_index)
+            .context("capture stage index out of bounds")?;
+        println!(
+            "  capture stage {completed}/{} complete at {} B; starting stage {}/{} (mode=0x{:04x})",
+            stages.len(),
+            stream_len,
+            next_index.saturating_add(1),
+            stages.len(),
+            next.mode
+        );
+        start_capture(session, next, security, verbose).with_context(|| {
+            format!(
+                "GetFingerprint stage {} failed",
+                next_index.saturating_add(1)
+            )
+        })?;
+        *stage_target =
+            expected_stage_bytes(next).map(|remaining| stream_len.saturating_add(remaining));
+        Ok(false)
+    } else {
+        println!(
+            "  capture stage {}/{} complete at {} B",
+            (*stage_index).saturating_add(1),
+            stages.len(),
+            stream_len
+        );
+        Ok(true)
+    }
+}
+
+fn poll_finger_state(
+    session: &mut Session,
+    baseline: &mut Option<(u8, u8)>,
+    finger_seen: &mut bool,
+    last_state: &mut Option<(u8, u8)>,
+    state_polls: usize,
+    verbose: bool,
+) {
+    match send_tls_command(session, &[OPCODE_GET_FINGER_STATE], "GetFingerState", false) {
+        Ok(reply) => match parse_finger_state(&reply) {
+            Ok((state, presence)) => {
+                let changed = *last_state != Some((state, presence));
+                if verbose && (changed || state_polls.is_multiple_of(10)) {
+                    println!(
+                        "  finger state={state}, presence={presence}, raw={}",
+                        hex::encode(&reply)
+                    );
+                }
+                *last_state = Some((state, presence));
+                let base = *baseline.get_or_insert((state, presence));
+                let detected = presence != 0 || (state != 0 && state != base.0);
+                if detected && !*finger_seen {
+                    *finger_seen = true;
+                    println!("Finger detected — reading EP 0x82 scanlines...");
+                }
+            }
+            Err(err) => {
+                if verbose {
+                    println!("  warning: {err:#}");
+                }
+            }
+        },
+        Err(err) => {
+            if verbose {
+                println!("  warning: {err:#}");
+            }
+        }
+    }
+}
+
+fn log_idle_swipe(
+    stage_index: usize,
+    stages: &[PrintConfig],
+    stage_target: Option<usize>,
+    stream_len: usize,
+) {
+    if stage_index.saturating_add(1) < stages.len() && stage_target.is_some() {
+        println!(
+            "  warning: capture stage {}/{} incomplete ({} B; target {} B); skipping remaining stages",
+            stage_index.saturating_add(1),
+            stages.len(),
+            stream_len,
+            stage_target.unwrap_or(0)
+        );
+    } else {
+        println!("  EP 0x82 stream idle for 800 ms after swipe data");
     }
 }
 
@@ -631,6 +818,7 @@ fn wait_and_read_fp_stream(
     security: Option<&FpSecurityParams>,
     verbose: bool,
 ) -> Result<Vec<u8>> {
+    let first_stage = stages.first().context("no capture stages configured")?;
     let mut stream = Vec::new();
     let mut buffer = vec![0u8; usb::FP_READ_CHUNK];
     let mut baseline: Option<(u8, u8)> = None;
@@ -639,8 +827,8 @@ fn wait_and_read_fp_stream(
     let mut last_state: Option<(u8, u8)> = None;
     let mut state_polls = 0usize;
     let mut stage_index = 0usize;
-    let mut stage_target = expected_stage_bytes(&stages[0]);
-    let raw_stage = stages.len() == 1 && stages[0].data.is_empty();
+    let mut stage_target = expected_stage_bytes(first_stage);
+    let raw_stage = stages.len() == 1 && first_stage.data.is_empty();
     let mut parse_pos = 0usize;
     let mut active_frames = 0usize;
     let mut inactive_after_active = 0usize;
@@ -665,75 +853,34 @@ fn wait_and_read_fp_stream(
             .context("EP 0x82 read failed during capture")?
         {
             Some(n) if n > 0 => {
-                stream.extend_from_slice(&buffer[..n]);
+                stream.extend_from_slice(buffer.get(..n).unwrap_or_default());
                 last_data = Some(Instant::now());
                 if verbose {
                     println!("  EP 0x82 read: {n} B (total {} B)", stream.len());
                 }
 
-                if raw_stage {
-                    let frame_len = (stages[0].param8 as usize).max(image::FRAME_HEADER_LEN + 200);
-                    while parse_pos + frame_len <= stream.len() {
-                        let slice = &stream[parse_pos..parse_pos + frame_len];
-                        let Ok(header) = image::FrameHeader::parse(slice) else {
-                            parse_pos += 1;
-                            continue;
-                        };
-                        let active = image::unpack_line(&header, &slice[image::FRAME_HEADER_LEN..])
-                            .map(|row| image::is_active_row(&row))
-                            .unwrap_or(false);
-                        if active {
-                            active_frames += 1;
-                            inactive_after_active = 0;
-                            if active_frames == 1 {
-                                println!("Finger swipe data detected — capturing scanlines...");
-                            }
-                        } else if active_frames > 0 {
-                            inactive_after_active += 1;
-                            if inactive_after_active >= 200 {
-                                println!(
-                                    "  swipe capture complete: {active_frames} active rows ({} B read)",
-                                    stream.len()
-                                );
-                                break;
-                            }
-                        }
-                        parse_pos += frame_len;
-                    }
-                    if active_frames > 0 && inactive_after_active >= 200 {
-                        break;
-                    }
+                if raw_stage
+                    && scan_raw_fp_frames(
+                        &stream,
+                        first_stage,
+                        &mut parse_pos,
+                        &mut active_frames,
+                        &mut inactive_after_active,
+                    )
+                {
+                    break;
                 }
 
-                if let Some(target) = stage_target {
-                    if stream.len() >= target {
-                        if stage_index + 1 < stages.len() {
-                            let completed = stage_index + 1;
-                            stage_index += 1;
-                            let next = &stages[stage_index];
-                            println!(
-                                "  capture stage {completed}/{} complete at {} B; starting stage {}/{} (mode=0x{:04x})",
-                                stages.len(),
-                                stream.len(),
-                                stage_index + 1,
-                                stages.len(),
-                                next.mode
-                            );
-                            start_capture(session, next, security, verbose).with_context(|| {
-                                format!("GetFingerprint stage {} failed", stage_index + 1)
-                            })?;
-                            stage_target = expected_stage_bytes(next)
-                                .map(|remaining| stream.len() + remaining);
-                        } else {
-                            println!(
-                                "  capture stage {}/{} complete at {} B",
-                                stage_index + 1,
-                                stages.len(),
-                                stream.len()
-                            );
-                            break;
-                        }
-                    }
+                if advance_capture_stage(
+                    session,
+                    stages,
+                    security,
+                    verbose,
+                    &mut stage_index,
+                    &mut stage_target,
+                    stream.len(),
+                )? {
+                    break;
                 }
             }
             _ => {
@@ -747,38 +894,15 @@ fn wait_and_read_fp_stream(
                     }
                     continue;
                 }
-                state_polls += 1;
-                match send_tls_command(session, &[OPCODE_GET_FINGER_STATE], "GetFingerState", false)
-                {
-                    Ok(reply) => match parse_finger_state(&reply) {
-                        Ok((state, presence)) => {
-                            let changed = last_state != Some((state, presence));
-                            if verbose && (changed || state_polls.is_multiple_of(10)) {
-                                println!(
-                                    "  finger state={state}, presence={presence}, raw={}",
-                                    hex::encode(&reply)
-                                );
-                            }
-                            last_state = Some((state, presence));
-                            let base = *baseline.get_or_insert((state, presence));
-                            let detected = presence != 0 || (state != 0 && state != base.0);
-                            if detected && !finger_seen {
-                                finger_seen = true;
-                                println!("Finger detected — reading EP 0x82 scanlines...");
-                            }
-                        }
-                        Err(err) => {
-                            if verbose {
-                                println!("  warning: {err:#}");
-                            }
-                        }
-                    },
-                    Err(err) => {
-                        if verbose {
-                            println!("  warning: {err:#}");
-                        }
-                    }
-                }
+                state_polls = state_polls.saturating_add(1);
+                poll_finger_state(
+                    session,
+                    &mut baseline,
+                    &mut finger_seen,
+                    &mut last_state,
+                    state_polls,
+                    verbose,
+                );
             }
         }
 
@@ -786,17 +910,7 @@ fn wait_and_read_fp_stream(
             if last.elapsed() >= Duration::from_millis(800)
                 && stream_has_swipe_frames(&stream, security)
             {
-                if stage_index + 1 < stages.len() && stage_target.is_some() {
-                    println!(
-                        "  warning: capture stage {}/{} incomplete ({} B; target {} B); skipping remaining stages",
-                        stage_index + 1,
-                        stages.len(),
-                        stream.len(),
-                        stage_target.unwrap_or(0)
-                    );
-                } else {
-                    println!("  EP 0x82 stream idle for 800 ms after swipe data");
-                }
+                log_idle_swipe(stage_index, stages, stage_target, stream.len());
                 break;
             }
         }
@@ -812,24 +926,30 @@ fn wait_and_read_fp_stream(
 /// are plaintext while subsequent swipe data is AES-CBC encrypted.
 fn plaintext_frames_end(stream: &[u8]) -> usize {
     let mut pos = 0usize;
-    while pos + 8 <= stream.len() {
-        if !(stream[pos] == 0x01 && (stream[pos + 1] == 0xfe || stream[pos + 1] == 0x01)) {
+    while pos.saturating_add(8) <= stream.len() {
+        let is_sync = stream
+            .get(pos..pos.saturating_add(2))
+            .is_some_and(|bytes| bytes == [0x01, 0xfe] || bytes == [0x01, 0x01]);
+        if !is_sync {
             break;
         }
         let mut chosen = None;
         for len in [image::SWIPE_FRAME_LEN, image::CALIB_FRAME_LEN] {
-            let end = pos + len;
-            if end == stream.len()
-                || (end + 2 <= stream.len()
-                    && stream[end] == 0x01
-                    && (stream[end + 1] == 0xfe || stream[end + 1] == 0x01))
-            {
+            let end = pos.saturating_add(len);
+            let next_sync = if end == stream.len() {
+                true
+            } else {
+                stream
+                    .get(end..end.saturating_add(2))
+                    .is_some_and(|bytes| bytes == [0x01, 0xfe] || bytes == [0x01, 0x01])
+            };
+            if next_sync {
                 chosen = Some(len);
                 break;
             }
         }
         match chosen {
-            Some(len) => pos += len,
+            Some(len) => pos = pos.saturating_add(len),
             None => break,
         }
     }
@@ -853,7 +973,9 @@ fn decrypt_if_needed(
             "  EP 0x82 stream starts with {plain_prefix} B of plaintext frames; decrypting tail"
         );
     }
-    let tail = &stream[plain_prefix..];
+    let Some(tail) = stream.get(plain_prefix..) else {
+        return Ok((stream, false));
+    };
     if tail.is_empty() {
         return Ok((stream, false));
     }
@@ -869,9 +991,13 @@ fn decrypt_if_needed(
         "  decrypted EP 0x82 tail with runtime key/IV: {} -> {} B (first bytes {})",
         tail.len(),
         plaintext_tail.len(),
-        hex::encode(&plaintext_tail[..plaintext_tail.len().min(8)])
+        hex::encode(
+            plaintext_tail
+                .get(..plaintext_tail.len().min(8))
+                .unwrap_or_default()
+        )
     );
-    let mut combined = stream[..plain_prefix].to_vec();
+    let mut combined = stream.get(..plain_prefix).unwrap_or_default().to_vec();
     combined.extend_from_slice(&plaintext_tail);
     Ok((combined, true))
 }
@@ -935,6 +1061,141 @@ pub fn capture_pgm(
     Ok(())
 }
 
+fn run_raw_prelude(
+    session: &mut Session,
+    raw_prelude: Option<&RawPrelude>,
+    verbose: bool,
+) -> Result<()> {
+    if let Some(prelude) = raw_prelude {
+        if let Some(command) = prelude.warmup_command.as_deref() {
+            println!("  running E13 print-config warmup capture");
+            run_config_command(session, command, "E13 warmup", verbose)
+                .context("E13 warmup capture failed")?;
+        }
+        for (index, step) in prelude.steps.iter().enumerate() {
+            match step {
+                RawPreludeStep::Patch(patch) => {
+                    load_run_patch_prelude(session, patch, verbose).with_context(|| {
+                        format!(
+                            "raw prelude patch step {}/{} failed",
+                            index.saturating_add(1),
+                            prelude.steps.len()
+                        )
+                    })?;
+                }
+                RawPreludeStep::Config(command) => {
+                    run_config_command(
+                        session,
+                        command,
+                        &format!(
+                            "prelude config {}/{}",
+                            index.saturating_add(1),
+                            prelude.steps.len()
+                        ),
+                        verbose,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "raw prelude config step {}/{} failed",
+                            index.saturating_add(1),
+                            prelude.steps.len()
+                        )
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn start_capture_with_security(
+    session: &mut Session,
+    first_stage: &PrintConfig,
+    force_encrypt_fp: bool,
+    verbose: bool,
+) -> Result<Option<FpSecurityParams>> {
+    if force_encrypt_fp {
+        let params = FpSecurityParams::generate(session.key_len)
+            .context("failed to generate fingerprint security params")?;
+        println!(
+            "  forcing fingerprint encryption (flag 0x4, runtime key selector {})",
+            params.blob.get(0x6c).copied().unwrap_or(0)
+        );
+        start_capture(session, first_stage, Some(&params), verbose)
+            .context("forced encrypted GetFingerprint failed")?;
+        Ok(Some(params))
+    } else {
+        match start_capture(session, first_stage, None, verbose) {
+            Ok(()) => {
+                println!("  plaintext capture start accepted (no flag 0x4 / no security blob)");
+                Ok(None)
+            }
+            Err(plain_err) => {
+                println!("  plaintext capture start failed: {plain_err:#}");
+                let _ = abort_fingerprint(session, verbose);
+                println!("  retrying with runtime security-params blob (flag 0x4, 06 00 6a 00)");
+                let params = FpSecurityParams::generate(session.key_len)
+                    .context("failed to generate fingerprint security params")?;
+                if let Err(enc_err) = start_capture(session, first_stage, Some(&params), verbose) {
+                    return Err(enc_err.context(format!(
+                        "capture start failed both plaintext ({plain_err:#}) and encrypted"
+                    )));
+                }
+                Ok(Some(params))
+            }
+        }
+    }
+}
+
+fn reconstruct_image(stream: &[u8], verbose: bool) -> Result<Image> {
+    println!("[capture 3/5] parsing EP 0x82 frames");
+    let frames = image::split_frames(stream).context("failed to parse EP 0x82 frames")?;
+    let swipe_frames = frames
+        .iter()
+        .filter(|frame| !frame.is_ignored_for_swipe())
+        .count();
+    let calibration_frames = frames.iter().filter(|frame| frame.calibration).count();
+    println!(
+        "  frames: {} total ({} swipe 208 B, {} calibration 272 B)",
+        frames.len(),
+        swipe_frames,
+        calibration_frames
+    );
+    ensure!(
+        swipe_frames > 0,
+        "EP 0x82 stream contained no 208-byte swipe frames ({} bytes captured)",
+        stream.len()
+    );
+
+    println!("[capture 4/5] reconstructing 200-column grayscale image");
+    let mut builder = ImageBuilder::new();
+    for frame in &frames {
+        builder
+            .push_frame(frame)
+            .context("failed to decode EP 0x82 scanline frame")?;
+    }
+    let raw_rows = builder.raw_row_count();
+    let image = builder
+        .finish(image::IMAGE_MAX_HEIGHT)
+        .context("failed to reconstruct fingerprint image")?;
+    ensure!(
+        image.height >= 150,
+        "swipe raster too short: {} rows (need 150..=300); swipe again",
+        image.height
+    );
+    println!(
+        "  decoded {raw_rows} raw rows -> {}x{} active raster",
+        image.width, image.height
+    );
+
+    // Keep the parser/layout types exercised when verbose frame diagnostics
+    // are requested.
+    if verbose {
+        log_frame_headers(&frames);
+    }
+    Ok(image)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture(
     session: &mut Session,
@@ -947,87 +1208,28 @@ fn run_capture(
     force_encrypt_fp: bool,
 ) -> Result<Image> {
     ensure!(!stages.is_empty(), "no capture stages configured");
-    let raw_stage = stages[0].data.is_empty();
+    let first_stage = stages
+        .first()
+        .context("no capture stages configured")?;
+    let raw_stage = first_stage.data.is_empty();
     if let Some(run_patch) = run_patch {
         println!("[capture 0/5] loading capture run-patch prelude (0x1a + 0x06)");
         load_run_patch_prelude(session, run_patch, verbose)
             .context("capture run-patch prelude failed")?;
     }
     if raw_stage {
-        if let Some(prelude) = raw_prelude {
-            if let Some(command) = prelude.warmup_command.as_deref() {
-                println!("  running E13 print-config warmup capture");
-                run_config_command(session, command, "E13 warmup", verbose)
-                    .context("E13 warmup capture failed")?;
-            }
-            for (index, step) in prelude.steps.iter().enumerate() {
-                match step {
-                    RawPreludeStep::Patch(patch) => {
-                        load_run_patch_prelude(session, patch, verbose).with_context(|| {
-                            format!(
-                                "raw prelude patch step {}/{} failed",
-                                index + 1,
-                                prelude.steps.len()
-                            )
-                        })?;
-                    }
-                    RawPreludeStep::Config(command) => {
-                        run_config_command(
-                            session,
-                            command,
-                            &format!("prelude config {}/{}", index + 1, prelude.steps.len()),
-                            verbose,
-                        )
-                        .with_context(|| {
-                            format!(
-                                "raw prelude config step {}/{} failed",
-                                index + 1,
-                                prelude.steps.len()
-                            )
-                        })?;
-                    }
-                }
-            }
-        }
+        run_raw_prelude(session, raw_prelude, verbose)?;
     }
     println!(
         "[capture 1/5] starting GetFingerprint (0x02), stage 1/{}",
         stages.len()
     );
-    let mut security: Option<FpSecurityParams> = None;
+    let security =
+        start_capture_with_security(session, first_stage, force_encrypt_fp, verbose)?;
 
-    if force_encrypt_fp {
-        let params = FpSecurityParams::generate(session.key_len)
-            .context("failed to generate fingerprint security params")?;
-        println!(
-            "  forcing fingerprint encryption (flag 0x4, runtime key selector {})",
-            params.blob[0x6c]
-        );
-        start_capture(session, &stages[0], Some(&params), verbose)
-            .context("forced encrypted GetFingerprint failed")?;
-        security = Some(params);
-    } else {
-        match start_capture(session, &stages[0], None, verbose) {
-            Ok(()) => {
-                println!("  plaintext capture start accepted (no flag 0x4 / no security blob)");
-            }
-            Err(plain_err) => {
-                println!("  plaintext capture start failed: {plain_err:#}");
-                let _ = abort_fingerprint(session, verbose);
-                println!("  retrying with runtime security-params blob (flag 0x4, 06 00 6a 00)");
-                let params = FpSecurityParams::generate(session.key_len)
-                    .context("failed to generate fingerprint security params")?;
-                if let Err(enc_err) = start_capture(session, &stages[0], Some(&params), verbose) {
-                    return Err(enc_err.context(format!(
-                        "capture start failed both plaintext ({plain_err:#}) and encrypted"
-                    )));
-                }
-                security = Some(params);
-            }
-        }
-    }
-
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .context("capture deadline overflow")?;
     println!("Ready — swipe your finger across the sensor now...");
     io::stdout().flush().ok();
 
@@ -1075,7 +1277,7 @@ fn run_capture(
         println!(
             "  stream preview ({} B): {}{}",
             stream.len(),
-            hex::encode(&stream[..preview_len]),
+            hex::encode(stream.get(..preview_len).unwrap_or_default()),
             if stream.len() > preview_len {
                 "..."
             } else {
@@ -1084,52 +1286,7 @@ fn run_capture(
         );
     }
 
-    println!("[capture 3/5] parsing EP 0x82 frames");
-    let frames = image::split_frames(&stream).context("failed to parse EP 0x82 frames")?;
-    let swipe_frames = frames
-        .iter()
-        .filter(|frame| !frame.is_ignored_for_swipe())
-        .count();
-    let calibration_frames = frames.iter().filter(|frame| frame.calibration).count();
-    println!(
-        "  frames: {} total ({} swipe 208 B, {} calibration 272 B)",
-        frames.len(),
-        swipe_frames,
-        calibration_frames
-    );
-    ensure!(
-        swipe_frames > 0,
-        "EP 0x82 stream contained no 208-byte swipe frames ({} bytes captured)",
-        stream.len()
-    );
-
-    println!("[capture 4/5] reconstructing 200-column grayscale image");
-    let mut builder = ImageBuilder::new();
-    for frame in &frames {
-        builder
-            .push_frame(frame)
-            .context("failed to decode EP 0x82 scanline frame")?;
-    }
-    let raw_rows = builder.raw_row_count();
-    let image = builder
-        .finish(image::IMAGE_MAX_HEIGHT)
-        .context("failed to reconstruct fingerprint image")?;
-    ensure!(
-        image.height >= 150,
-        "swipe raster too short: {} rows (need 150..=300); swipe again",
-        image.height
-    );
-    println!(
-        "  decoded {raw_rows} raw rows -> {}x{} active raster",
-        image.width, image.height
-    );
-
-    // Keep the parser/layout types exercised when verbose frame diagnostics
-    // are requested.
-    if verbose {
-        log_frame_headers(&frames);
-    }
-    Ok(image)
+    reconstruct_image(&stream, verbose)
 }
 
 fn log_frame_headers(frames: &[RawFrame]) {
@@ -1154,7 +1311,9 @@ mod tests {
 
     fn dummy_config() -> PrintConfig {
         let mut data = vec![0u8; 2204];
-        data[..4].copy_from_slice(&[0x03, 0x00, 0x09, 0x00]);
+        if let Some(dst) = data.get_mut(..4) {
+            dst.copy_from_slice(&[0x03, 0x00, 0x09, 0x00]);
+        }
         PrintConfig {
             name: "dummy".to_string(),
             data,
@@ -1164,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_plaintext_get_fingerprint_without_security_blob() {
+    fn builds_plaintext_get_fingerprint_without_security_blob() -> anyhow::Result<()> {
         let config = dummy_config();
         let command = build_get_fingerprint_command(
             Some(&config),
@@ -1173,11 +1332,16 @@ mod tests {
             None,
             true,
             false,
-        )
-        .unwrap();
-        assert_eq!(&command[..5], &[0x02, 0x20, 0x01, 0x01, 0x00]);
+        )?;
+        assert_eq!(
+            command.get(..5),
+            Some([0x02, 0x20, 0x01, 0x01, 0x00].as_slice())
+        );
         assert_eq!(command.len(), 5 + 2204);
-        assert_eq!(&command[5..9], &[0x03, 0x00, 0x09, 0x00]);
+        assert_eq!(
+            command.get(5..9),
+            Some([0x03, 0x00, 0x09, 0x00].as_slice())
+        );
         let with_reply = build_get_fingerprint_command(
             Some(&config),
             config.param8,
@@ -1185,12 +1349,11 @@ mod tests {
             None,
             true,
             true,
-        )
-        .unwrap();
+        )?;
         assert_eq!(with_reply.len(), 5 + 2204 + CONFIG_REPLY_BLOB.len());
         assert_eq!(
-            &with_reply[5 + 2204..5 + 2204 + CONFIG_REPLY_BLOB.len()],
-            &CONFIG_REPLY_BLOB
+            with_reply.get(5 + 2204..5 + 2204 + CONFIG_REPLY_BLOB.len()),
+            Some(CONFIG_REPLY_BLOB.as_slice())
         );
         let security_pos = command
             .windows(SECURITY_BLOB_HEADER.len())
@@ -1204,28 +1367,33 @@ mod tests {
             None,
             false,
             false,
-        )
-        .unwrap();
+        )?;
         assert_eq!(with_motion.len(), 5 + 2204 + 12);
         assert_eq!(
-            &with_motion[5 + 2204..5 + 2204 + 12],
-            &[0x15, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x28, 0x00, 0x00]
+            with_motion.get(5 + 2204..5 + 2204 + 12),
+            Some(
+                [0x15, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x28, 0x00, 0x00].as_slice()
+            )
         );
+        Ok(())
     }
 
     #[test]
-    fn builds_security_blob_and_encrypts_command_layout() {
+    fn builds_security_blob_and_encrypts_command_layout() -> anyhow::Result<()> {
         let config = dummy_config();
         let key = [0x11u8; 32];
         let iv = [0x22u8; 16];
-        let security = FpSecurityParams::from_key_iv(key, iv, 32).unwrap();
+        let security = FpSecurityParams::from_key_iv(key, iv, 32)?;
         assert_eq!(security.blob.len(), SECURITY_BLOB_LEN);
-        assert_eq!(&security.blob[0..4], &[0x06, 0x00, 0x6a, 0x00]);
-        assert_eq!(&security.blob[4..36], &key);
-        assert_eq!(&security.blob[36..52], &iv);
         assert_eq!(
-            &security.blob[0x68..0x6e],
-            &[0x00, 0x03, 0x00, 0x00, 0x04, 0x01]
+            security.blob.get(0..4),
+            Some([0x06, 0x00, 0x6a, 0x00].as_slice())
+        );
+        assert_eq!(security.blob.get(4..36), Some(key.as_slice()));
+        assert_eq!(security.blob.get(36..52), Some(iv.as_slice()));
+        assert_eq!(
+            security.blob.get(0x68..0x6e),
+            Some([0x00, 0x03, 0x00, 0x00, 0x04, 0x01].as_slice())
         );
 
         let command = build_get_fingerprint_command(
@@ -1235,43 +1403,56 @@ mod tests {
             Some(&security),
             true,
             false,
-        )
-        .unwrap();
+        )?;
         assert_eq!(command.len(), 5 + 2204 + SECURITY_BLOB_LEN);
-        let tail = &command[command.len() - SECURITY_BLOB_LEN..];
-        assert_eq!(&tail[..4], &SECURITY_BLOB_HEADER);
+        let tail = command
+            .get(command.len().saturating_sub(SECURITY_BLOB_LEN)..)
+            .ok_or_else(|| anyhow!("missing security blob tail"))?;
+        assert_eq!(
+            tail.get(..4),
+            Some(SECURITY_BLOB_HEADER.as_slice())
+        );
 
         let plaintext = vec![0x5au8; 64];
-        let (ciphertext, _) = aes_cbc_encrypt(&key, &iv, &plaintext).unwrap();
-        let decrypted = security.decrypt_stream(&ciphertext).unwrap();
+        let (ciphertext, _) = aes_cbc_encrypt(&key, &iv, &plaintext)?;
+        let decrypted = security.decrypt_stream(&ciphertext)?;
         assert_eq!(decrypted, plaintext);
-        assert!(security.decrypt_stream(&ciphertext[..20]).is_err());
+        let short = ciphertext
+            .get(..20)
+            .ok_or_else(|| anyhow!("missing short ciphertext"))?;
+        assert!(security.decrypt_stream(short).is_err());
+        Ok(())
     }
 
     #[test]
-    fn parses_finger_state_replies() {
+    fn parses_finger_state_replies() -> anyhow::Result<()> {
         assert_eq!(
-            parse_finger_state(&[0x00, 0x00, 0x05, 0x01, 0x01, 0x00, 0x00]).unwrap(),
+            parse_finger_state(&[0x00, 0x00, 0x05, 0x01, 0x01, 0x00, 0x00])?,
             (1, 1)
         );
         assert_eq!(
-            parse_finger_state(&[0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00]).unwrap(),
+            parse_finger_state(&[0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00])?,
             (0, 0)
         );
         assert_eq!(
-            parse_finger_state(&[0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00]).unwrap(),
+            parse_finger_state(&[0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00])?,
             (2, 1)
         );
         assert!(parse_finger_state(&[0x04, 0x04, 0x05, 0x00, 0x00]).is_err());
         assert!(parse_finger_state(&[0x00]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn security_blob_offsets_match_vendor_layout() {
-        let security = FpSecurityParams::from_key_iv([0xabu8; 32], [0xcdu8; 16], 24).unwrap();
-        assert_eq!(security.blob[0x6c], 2);
-        assert_eq!(security.blob[0x6d], 1);
-        assert_eq!(&security.blob[0x24..0x34], &[0xcdu8; 16]);
-        assert!(security.blob[0x34..0x44].iter().all(|&byte| byte == 0));
+    fn security_blob_offsets_match_vendor_layout() -> anyhow::Result<()> {
+        let security = FpSecurityParams::from_key_iv([0xabu8; 32], [0xcdu8; 16], 24)?;
+        assert_eq!(security.blob.get(0x6c), Some(&2));
+        assert_eq!(security.blob.get(0x6d), Some(&1));
+        assert_eq!(security.blob.get(0x24..0x34), Some([0xcdu8; 16].as_slice()));
+        assert!(security
+            .blob
+            .get(0x34..0x44)
+            .is_some_and(|slice| slice.iter().all(|&byte| byte == 0)));
+        Ok(())
     }
 }

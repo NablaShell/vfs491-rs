@@ -5,8 +5,8 @@ use std::time::Duration;
 #[path = "../src/usb.rs"]
 mod usb;
 
-fn hex_to_bytes(s: &str) -> Vec<u8> {
-    hex::decode(s.replace(' ', "")).unwrap()
+fn hex_to_bytes(s: &str) -> anyhow::Result<Vec<u8>> {
+    Ok(hex::decode(s.replace(' ', ""))?)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -16,11 +16,10 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(2);
     }
     let dev = usb::UsbDevice::open(0x138a, 0x003d, None, None)?;
-    let mut i = 1;
-    while i + 1 < args.len() {
-        let read_len: usize = args[i].parse()?;
-        let payload = hex_to_bytes(&args[i + 1]);
-        i += 2;
+    let mut parts = args.iter().skip(1);
+    while let (Some(read_len_arg), Some(payload_arg)) = (parts.next(), parts.next()) {
+        let read_len: usize = read_len_arg.parse()?;
+        let payload = hex_to_bytes(payload_arg)?;
         println!("TX ({}): {}", payload.len(), hex::encode(&payload));
         let t0 = std::time::Instant::now();
         match dev.write_command(&payload) {
@@ -37,7 +36,7 @@ fn main() -> anyhow::Result<()> {
                 "  RX ({} bytes, {} ms): {}",
                 n,
                 t0.elapsed().as_millis(),
-                hex::encode(&buf[..n])
+                hex::encode(buf.get(..n).unwrap_or(&buf))
             ),
             Err(e) => println!("  read ERR after {} ms: {e:#}", t0.elapsed().as_millis()),
         }

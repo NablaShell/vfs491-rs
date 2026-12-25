@@ -165,7 +165,7 @@ fn peer_closed(stream: &UnixStream) -> bool {
         revents: 0,
     };
     // SAFETY: `pfd` is a valid pollfd for the lifetime of this call.
-    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    let rc = unsafe { libc::poll(std::ptr::addr_of_mut!(pfd), 1, 0) };
     if rc < 0 {
         return true;
     }
@@ -190,7 +190,11 @@ fn send_retry(stream: &mut UnixStream, retry: i32) -> Result<()> {
 fn send_image(stream: &mut UnixStream, image: &Image) -> Result<()> {
     let width = i32::try_from(image.width).context("image width does not fit in i32")?;
     let height = i32::try_from(image.height).context("image height does not fit in i32")?;
-    if image.pixels.len() != image.width * image.height {
+    let expected_len = image
+        .width
+        .checked_mul(image.height)
+        .context("image dimensions overflow pixel count")?;
+    if image.pixels.len() != expected_len {
         bail!(
             "image pixel buffer length {} does not match {}x{}",
             image.pixels.len(),
@@ -209,7 +213,7 @@ fn send_image(stream: &mut UnixStream, image: &Image) -> Result<()> {
 }
 
 fn capture_once(options: &DaemonOptions, assets: &Assets) -> Result<Image> {
-    let mut session = init::initialize(InitOptions {
+    let mut session = init::initialize(&InitOptions {
         vendor_id: options.vendor_id,
         product_id: options.product_id,
         bus: options.bus,
@@ -232,8 +236,8 @@ fn capture_once(options: &DaemonOptions, assets: &Assets) -> Result<Image> {
 }
 
 /// Run forever as a `virtual_image` client for fprintd/libfprint 2.
-pub fn run(options: DaemonOptions) -> Result<()> {
-    let assets = load_assets(&options)?;
+pub fn run(options: &DaemonOptions) -> Result<()> {
+    let assets = load_assets(options)?;
     println!(
         "vfs491-rs daemon: socket={} timeout={}s",
         options.socket.display(),
@@ -243,7 +247,7 @@ pub fn run(options: DaemonOptions) -> Result<()> {
     loop {
         let mut stream = connect_wait(&options.socket)?;
         while !peer_closed(&stream) {
-            match capture_once(&options, &assets) {
+            match capture_once(options, &assets) {
                 Ok(image) => {
                     if peer_closed(&stream) {
                         println!("virtual_image client closed during capture; discarding frame");
@@ -290,20 +294,29 @@ mod tests {
     use std::io::Read;
 
     #[test]
-    fn sends_virtual_image_header_and_pixels() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
+    fn sends_virtual_image_header_and_pixels() -> Result<()> {
+        let (mut client, mut server) = UnixStream::pair()?;
         let image = Image {
             width: 2,
             height: 2,
             pixels: vec![10, 20, 30, 40],
         };
-        send_image(&mut client, &image).unwrap();
+        send_image(&mut client, &image)?;
         drop(client);
         let mut buf = Vec::new();
-        server.read_to_end(&mut buf).unwrap();
+        server.read_to_end(&mut buf)?;
         assert_eq!(buf.len(), 8 + 4);
-        assert_eq!(i32::from_ne_bytes(buf[0..4].try_into().unwrap()), 2);
-        assert_eq!(i32::from_ne_bytes(buf[4..8].try_into().unwrap()), 2);
-        assert_eq!(&buf[8..], &[10, 20, 30, 40]);
+        let width_bytes: [u8; 4] = buf
+            .get(0..4)
+            .context("missing width bytes")?
+            .try_into()?;
+        let height_bytes: [u8; 4] = buf
+            .get(4..8)
+            .context("missing height bytes")?
+            .try_into()?;
+        assert_eq!(i32::from_ne_bytes(width_bytes), 2);
+        assert_eq!(i32::from_ne_bytes(height_bytes), 2);
+        assert_eq!(buf.get(8..).context("missing pixels")?, [10, 20, 30, 40]);
+        Ok(())
     }
 }
