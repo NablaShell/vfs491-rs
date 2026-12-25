@@ -1,0 +1,17 @@
+pkgbase = vfs491-rs
+	pkgdesc = User-space driver for Validity Sensors VFS491 (138a:003d)
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/NablaShell/vfs491-rs
+	arch = x86_64
+	license = MIT
+	license = Apache-2.0
+	makedepends = cargo
+	makedepends = git
+	depends = glibc
+	depends = gcc-libs
+	depends = libusb
+	source = git+https://github.com/NablaShell/vfs491-rs.git#tag=v0.1.0
+	sha256sums = SKIP
+
+pkgname = vfs491-rs

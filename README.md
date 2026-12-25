@@ -51,7 +51,8 @@ daemon and connects the sensor to the standard Linux fingerprint stack
   with `scripts/extract_assets.py` and installed separately with restrictive
   permissions.
 - **Systemd sandboxing:** `contrib/vfs491-rs.service` runs the daemon with
-  `ProtectSystem=strict`, `ReadOnlyPaths=/var/lib/vfs491-rs`,
+  `ProtectSystem=strict`, `ProtectHome=yes`,
+  `ReadOnlyPaths=/var/lib/vfs491-rs`, `ReadWritePaths=/var/lib/fprint`,
   `StateDirectoryMode=0700`, `PrivateTmp=true`, `NoNewPrivileges=true` and a
   system-call filter. `contrib/fprintd.service.d/vfs491-rs.conf` enables the
   `virtual_image` driver allowlist, creates `/run/vfs491-rs` with mode `0700`
@@ -83,6 +84,21 @@ cargo fmt -- --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+#### Arch Linux package
+
+The repository ships `contrib/arch/PKGBUILD` and `.SRCINFO` (ready for AUR).
+Build and install locally with:
+
+```bash
+git clone https://github.com/NablaShell/vfs491-rs.git
+cd vfs491-rs/contrib/arch
+makepkg -si
+```
+
+A prebuilt `vfs491-rs-x86_64-unknown-linux-gnu.tar.gz` binary, the systemd
+unit and the udev rule are also attached to the GitHub Releases page. External
+HP assets still have to be extracted as described below.
 
 The release profile in `Cargo.toml` is tuned for a compact stripped binary:
 `opt-level = "z"`, LTO, `codegen-units = 1`, `strip = true` and
@@ -313,7 +329,8 @@ libfprint 2.
   официального пакета HP с помощью `scripts/extract_assets.py` и
   устанавливаются отдельно с ограничительными правами.
 - **Песочница systemd:** `contrib/vfs491-rs.service` запускает демон с
-  `ProtectSystem=strict`, `ReadOnlyPaths=/var/lib/vfs491-rs`,
+  `ProtectSystem=strict`, `ProtectHome=yes`,
+  `ReadOnlyPaths=/var/lib/vfs491-rs`, `ReadWritePaths=/var/lib/fprint`,
   `StateDirectoryMode=0700`, `PrivateTmp=true`, `NoNewPrivileges=true` и
   фильтром системных вызовов. Drop-in
   `contrib/fprintd.service.d/vfs491-rs.conf` включает allowlist драйвера
@@ -346,6 +363,21 @@ cargo fmt -- --check
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+#### Пакет для Arch Linux
+
+В репозитории лежат `contrib/arch/PKGBUILD` и `.SRCINFO` (готовы для AUR).
+Локальная сборка и установка:
+
+```bash
+git clone https://github.com/NablaShell/vfs491-rs.git
+cd vfs491-rs/contrib/arch
+makepkg -si
+```
+
+Готовый бинарник `vfs491-rs-x86_64-unknown-linux-gnu.tar.gz`, systemd-юнит и
+правило udev также прикреплены к GitHub Releases. Внешние ассеты HP по-прежнему
+нужно извлечь вручную, как описано ниже.
 
 Release-профиль в `Cargo.toml` настроен на компактный stripped-бинарник:
 `opt-level = "z"`, LTO, `codegen-units = 1`, `strip = true` и

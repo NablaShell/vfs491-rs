@@ -1,0 +1,37 @@
+# Maintainer: NablaShell <nabla.shell@proton.me>
+pkgname=vfs491-rs
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="User-space driver for Validity Sensors VFS491 (138a:003d)"
+arch=('x86_64')
+url="https://github.com/NablaShell/vfs491-rs"
+license=('MIT' 'Apache-2.0')
+depends=('glibc' 'gcc-libs' 'libusb')
+makedepends=('cargo' 'git')
+source=("git+${url}.git#tag=v${pkgver}")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$pkgname"
+
+  install -Dm755 target/release/vfs491-rs "$pkgdir/usr/bin/vfs491-rs"
+
+  install -Dm644 contrib/vfs491-rs.service \
+    "$pkgdir/usr/lib/systemd/system/vfs491-rs.service"
+  sed -i 's|/usr/local/bin/vfs491-rs|/usr/bin/vfs491-rs|' \
+    "$pkgdir/usr/lib/systemd/system/vfs491-rs.service"
+
+  install -Dm644 contrib/fprintd.service.d/vfs491-rs.conf \
+    "$pkgdir/usr/lib/systemd/system/fprintd.service.d/vfs491-rs.conf"
+
+  install -Dm644 contrib/99-vfs491-rs.rules \
+    "$pkgdir/usr/lib/udev/rules.d/99-vfs491-rs.rules"
+
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}

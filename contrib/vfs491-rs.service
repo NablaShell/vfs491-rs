@@ -18,8 +18,9 @@ StateDirectoryMode=0700
 
 # Hardening (root is required on this device unless a udev rule grants access).
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
 ReadOnlyPaths=/var/lib/vfs491-rs
+ReadWritePaths=/var/lib/fprint
 PrivateTmp=true
 PrivateDevices=false
 NoNewPrivileges=true
