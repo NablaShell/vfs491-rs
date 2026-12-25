@@ -13,8 +13,8 @@
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use anyhow::{bail, ensure, Context, Result};
+use num_bigint_dig::BigUint;
 use rand::RngCore;
-use rsa::BigUint;
 use sha1::{Digest, Sha1};
 
 use md5::Md5;
