@@ -18,6 +18,7 @@ use crate::crypto::{
     LABEL_SERVER_FINISHED, RECORD_ALERT, RECORD_APPLICATION_DATA, RECORD_CHANGE_CIPHER_SPEC,
     RECORD_HANDSHAKE,
 };
+use crate::device::DeviceProfile;
 use crate::protocol::{self, VersionInfo, GET_VERSION_REPLY_LEN, GET_VERSION_REQUEST};
 use crate::usb::UsbDevice;
 
@@ -698,7 +699,7 @@ fn perform_handshake(
 /// Inputs for [`initialize`].
 pub struct InitOptions {
     pub vendor_id: u16,
-    pub product_id: u16,
+    pub profile: DeviceProfile,
     pub bus: Option<u8>,
     pub address: Option<u8>,
     pub patch1: Vec<u8>,
@@ -711,6 +712,7 @@ pub struct InitOptions {
 #[allow(dead_code)]
 pub struct Session {
     pub device: UsbDevice,
+    pub profile: DeviceProfile,
     pub version: VersionInfo,
     pub raw_version_reply: Vec<u8>,
     pub start_info: Vec<u8>,
@@ -774,7 +776,7 @@ fn open_sensor(options: &InitOptions) -> Result<UsbDevice> {
     println!("[init 1/9] opening USB device");
     let device = UsbDevice::open(
         options.vendor_id,
-        options.product_id,
+        options.profile.product_id,
         options.bus,
         options.address,
     )
@@ -967,6 +969,9 @@ pub fn initialize(options: &InitOptions) -> Result<Session> {
     validate_patch_image(&options.patch1, PATCH1_EXPECTED_LEN, "patch1.bin")?;
     validate_patch_image(&options.patch2, PATCH2_EXPECTED_LEN, "patch2.bin")?;
     let verbose = options.verbose;
+    if verbose {
+        println!("device profile: {}", options.profile.describe());
+    }
 
     let device = open_sensor(options)?;
     let start_info = download_patch1_and_probe(&device, &options.patch1, verbose)?;
@@ -1020,6 +1025,7 @@ pub fn initialize(options: &InitOptions) -> Result<Session> {
     println!("[init] complete: RSA TLS session established (suite 0x{:04x}, key_len {}, server Finished verified)", handshake.cipher_suite, handshake.key_len);
     Ok(Session {
         device,
+        profile: options.profile,
         version: version_after_patch2,
         raw_version_reply: raw_after_patch2,
         start_info,

@@ -19,6 +19,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use rand::RngCore;
 
 use crate::crypto::aes_cbc_decrypt;
+use crate::device::DeviceProfile;
 use crate::image::{self, Image, ImageBuilder, RawFrame};
 use crate::init::Session;
 use crate::protocol;
@@ -1147,7 +1148,7 @@ fn start_capture_with_security(
     }
 }
 
-fn reconstruct_image(stream: &[u8], verbose: bool) -> Result<Image> {
+fn reconstruct_image(stream: &[u8], profile: DeviceProfile, verbose: bool) -> Result<Image> {
     println!("[capture 3/5] parsing EP 0x82 frames");
     let frames = image::split_frames(stream).context("failed to parse EP 0x82 frames")?;
     let swipe_frames = frames
@@ -1168,7 +1169,7 @@ fn reconstruct_image(stream: &[u8], verbose: bool) -> Result<Image> {
     );
 
     println!("[capture 4/5] reconstructing 200-column grayscale image");
-    let mut builder = ImageBuilder::new();
+    let mut builder = ImageBuilder::with_profile(profile);
     for frame in &frames {
         builder
             .push_frame(frame)
@@ -1176,7 +1177,7 @@ fn reconstruct_image(stream: &[u8], verbose: bool) -> Result<Image> {
     }
     let raw_rows = builder.raw_row_count();
     let image = builder
-        .finish(image::IMAGE_MAX_HEIGHT)
+        .finish(profile.image_max_height)
         .context("failed to reconstruct fingerprint image")?;
     ensure!(
         image.height >= 150,
@@ -1286,7 +1287,7 @@ fn run_capture(
         );
     }
 
-    reconstruct_image(&stream, verbose)
+    reconstruct_image(&stream, session.profile, verbose)
 }
 
 fn log_frame_headers(frames: &[RawFrame]) {

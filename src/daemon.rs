@@ -23,6 +23,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use crate::capture::{self, PrintConfig, RawPrelude};
+use crate::device::DeviceProfile;
 use crate::image::Image;
 use crate::init::{self, InitOptions};
 
@@ -36,7 +37,7 @@ pub struct DaemonOptions {
     pub verbose: bool,
     pub encrypt_fp: bool,
     pub vendor_id: u16,
-    pub product_id: u16,
+    pub profile: DeviceProfile,
     pub bus: Option<u8>,
     pub address: Option<u8>,
 }
@@ -66,8 +67,8 @@ fn resolve_patch(args: &DaemonOptions, name: &str) -> Result<PathBuf> {
 }
 
 fn load_assets(options: &DaemonOptions) -> Result<Assets> {
-    let patch1_path = resolve_patch(options, "patch1.bin")?;
-    let patch2_path = resolve_patch(options, "patch2.bin")?;
+    let patch1_path = resolve_patch(options, options.profile.patch1_asset)?;
+    let patch2_path = resolve_patch(options, options.profile.patch2_asset)?;
     let patch1 = std::fs::read(&patch1_path)
         .with_context(|| format!("failed to read patch1 image {}", patch1_path.display()))?;
     let patch2 = std::fs::read(&patch2_path)
@@ -79,7 +80,9 @@ fn load_assets(options: &DaemonOptions) -> Result<Assets> {
     )?;
     let run_patch = match options.assets_dir.as_ref() {
         Some(dir) => {
-            let path = dir.join("capture").join("runpatch_e12.bin");
+            let path = dir
+                .join(options.profile.capture_dir)
+                .join(options.profile.run_patch_asset);
             if path.is_file() {
                 Some(
                     std::fs::read(&path)
@@ -105,7 +108,7 @@ fn load_assets(options: &DaemonOptions) -> Result<Assets> {
         );
     }
     let raw_prelude = match options.assets_dir.as_ref() {
-        Some(dir) => capture::load_raw_prelude(&dir.join("capture"))
+        Some(dir) => capture::load_raw_prelude(&dir.join(options.profile.capture_dir))
             .context("failed to load raw capture prelude assets")?,
         None => RawPrelude::default(),
     };
@@ -215,7 +218,7 @@ fn send_image(stream: &mut UnixStream, image: &Image) -> Result<()> {
 fn capture_once(options: &DaemonOptions, assets: &Assets) -> Result<Image> {
     let mut session = init::initialize(&InitOptions {
         vendor_id: options.vendor_id,
-        product_id: options.product_id,
+        profile: options.profile,
         bus: options.bus,
         address: options.address,
         patch1: assets.patch1.clone(),
@@ -239,7 +242,8 @@ fn capture_once(options: &DaemonOptions, assets: &Assets) -> Result<Image> {
 pub fn run(options: &DaemonOptions) -> Result<()> {
     let assets = load_assets(options)?;
     println!(
-        "vfs491-rs daemon: socket={} timeout={}s",
+        "vfs491-rs daemon: device={} socket={} timeout={}s",
+        options.profile.describe(),
         options.socket.display(),
         options.timeout.as_secs()
     );

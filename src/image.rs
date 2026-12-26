@@ -13,6 +13,8 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
+use crate::device::DeviceProfile;
+
 pub const IMAGE_WIDTH: usize = 200;
 pub const IMAGE_MAX_HEIGHT: usize = 300;
 
@@ -273,13 +275,24 @@ pub fn split_frames(stream: &[u8]) -> Result<Vec<RawFrame>> {
     Ok(frames)
 }
 
-/// Descramble one unpacked 264-column line and return the 200 primary pixels.
+/// Descramble one unpacked 264-column line and return the 200 primary pixels
+/// using the default (VFS491) device profile's permutation table.
+pub fn unpack_line(header: FrameHeader, payload: &[u8]) -> Result<[u8; PRIMARY_STRIP_LEN]> {
+    unpack_line_with_profile(&DeviceProfile::default(), header, payload)
+}
+
+/// Descramble one unpacked line with a device profile's permutation table.
 ///
 /// Uses the `UnpackLineRT` rule `out[perm[i]] = in[i]`. Secondary columns
 /// (`200..264`) are discarded for the 200-column PGM output.
-pub fn unpack_line(header: FrameHeader, payload: &[u8]) -> Result<[u8; PRIMARY_STRIP_LEN]> {
+pub fn unpack_line_with_profile(
+    profile: &DeviceProfile,
+    header: FrameHeader,
+    payload: &[u8],
+) -> Result<[u8; PRIMARY_STRIP_LEN]> {
     let mode = header.decode_mode();
     let mut full = [0u8; FULL_STRIP_LEN];
+    let runtime_perm = profile.runtime_perm;
     match mode {
         8 => {
             ensure!(
@@ -290,7 +303,7 @@ pub fn unpack_line(header: FrameHeader, payload: &[u8]) -> Result<[u8; PRIMARY_S
             for (&pixel, &perm) in payload
                 .iter()
                 .take(FULL_STRIP_LEN)
-                .zip(VFS4XX_RUNTIME_PERM.iter())
+                .zip(runtime_perm.iter())
             {
                 if let Some(slot) = full.get_mut(usize::from(perm)) {
                     *slot = pixel;
@@ -308,8 +321,8 @@ pub fn unpack_line(header: FrameHeader, payload: &[u8]) -> Result<[u8; PRIMARY_S
                 let low_index = i.saturating_mul(2);
                 let high_index = low_index.saturating_add(1);
                 if let (Some(&low_perm), Some(&high_perm)) = (
-                    VFS4XX_RUNTIME_PERM.get(low_index),
-                    VFS4XX_RUNTIME_PERM.get(high_index),
+                    runtime_perm.get(low_index),
+                    runtime_perm.get(high_index),
                 ) {
                     if let Some(slot) = full.get_mut(usize::from(low_perm)) {
                         *slot = byte << 4;
@@ -403,11 +416,20 @@ pub struct Image {
 #[derive(Debug, Clone, Default)]
 pub struct ImageBuilder {
     rows: Vec<[u8; PRIMARY_STRIP_LEN]>,
+    profile: DeviceProfile,
 }
 
 impl ImageBuilder {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_profile(profile: DeviceProfile) -> Self {
+        Self {
+            rows: Vec::new(),
+            profile,
+        }
     }
 
     /// Decode and append one non-calibration swipe frame.
@@ -415,7 +437,7 @@ impl ImageBuilder {
         if frame.is_ignored_for_swipe() {
             return Ok(());
         }
-        let row = unpack_line(frame.header, &frame.payload)?;
+        let row = unpack_line_with_profile(&self.profile, frame.header, &frame.payload)?;
         self.rows.push(row);
         Ok(())
     }
@@ -434,7 +456,8 @@ impl ImageBuilder {
         const GATE_NOISE: f64 = 8.0;
         const GATE_CONTRAST: f64 = 0.105;
 
-        let cap = max_height.min(IMAGE_MAX_HEIGHT);
+        let profile = self.profile;
+        let cap = max_height.min(profile.image_max_height);
         let mut rows: Vec<[u8; PRIMARY_STRIP_LEN]> =
             self.rows.iter().copied().filter(is_active_row).collect();
         if rows.is_empty() {
@@ -508,7 +531,8 @@ impl ImageBuilder {
         }
         rows = resampled;
         let height = rows.len();
-        let capacity = IMAGE_WIDTH
+        let capacity = profile
+            .image_width
             .checked_mul(height)
             .context("image dimensions overflow")?;
         let mut pixels = Vec::with_capacity(capacity);
@@ -516,7 +540,7 @@ impl ImageBuilder {
             pixels.extend_from_slice(&row);
         }
         let mut image = Image {
-            width: IMAGE_WIDTH,
+            width: profile.image_width,
             height,
             pixels,
         };

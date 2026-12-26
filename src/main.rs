@@ -1,6 +1,7 @@
 mod capture;
 mod crypto;
 mod daemon;
+mod device;
 mod image;
 mod init;
 mod protocol;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
+use crate::device::{DeviceModel, DeviceProfile};
 use crate::protocol::{VersionInfo, GET_VERSION_REPLY_LEN, GET_VERSION_REQUEST};
 use crate::usb::UsbDevice;
 
@@ -42,9 +44,12 @@ struct ProbeArgs {
     /// USB vendor ID in hex
     #[arg(long, default_value = "138a", value_parser = parse_hex_u16)]
     vid: u16,
-    /// USB product ID in hex (0x003d = VFS491, 0x003f = VFS495)
-    #[arg(long, default_value = "003d", value_parser = parse_hex_u16)]
-    pid: u16,
+    /// Manual device profile override (auto-detected from USB bus by default)
+    #[arg(long, value_name = "DEVICE", value_enum)]
+    device: Option<DeviceModel>,
+    /// USB product ID in hex (optional; must match --device/auto-detected profile)
+    #[arg(long, value_parser = parse_hex_u16)]
+    pid: Option<u16>,
     /// Select device by USB bus number (hex)
     #[arg(long, value_parser = parse_hex_u8)]
     bus: Option<u8>,
@@ -70,9 +75,12 @@ struct InitArgs {
     /// USB vendor ID in hex
     #[arg(long, default_value = "138a", value_parser = parse_hex_u16)]
     vid: u16,
-    /// USB product ID in hex (0x003d = VFS491, 0x003f = VFS495)
-    #[arg(long, default_value = "003d", value_parser = parse_hex_u16)]
-    pid: u16,
+    /// Manual device profile override (auto-detected from USB bus by default)
+    #[arg(long, value_name = "DEVICE", value_enum)]
+    device: Option<DeviceModel>,
+    /// USB product ID in hex (optional; must match --device/auto-detected profile)
+    #[arg(long, value_parser = parse_hex_u16)]
+    pid: Option<u16>,
     /// Select device by USB bus number (hex)
     #[arg(long, value_parser = parse_hex_u8)]
     bus: Option<u8>,
@@ -115,9 +123,12 @@ struct CapturePgmArgs {
     /// USB vendor ID in hex
     #[arg(long, default_value = "138a", value_parser = parse_hex_u16)]
     vid: u16,
-    /// USB product ID in hex (0x003d = VFS491, 0x003f = VFS495)
-    #[arg(long, default_value = "003d", value_parser = parse_hex_u16)]
-    pid: u16,
+    /// Manual device profile override (auto-detected from USB bus by default)
+    #[arg(long, value_name = "DEVICE", value_enum)]
+    device: Option<DeviceModel>,
+    /// USB product ID in hex (optional; must match --device/auto-detected profile)
+    #[arg(long, value_parser = parse_hex_u16)]
+    pid: Option<u16>,
     /// Select device by USB bus number (hex)
     #[arg(long, value_parser = parse_hex_u8)]
     bus: Option<u8>,
@@ -153,9 +164,12 @@ struct DaemonArgs {
     /// USB vendor ID in hex
     #[arg(long, default_value = "138a", value_parser = parse_hex_u16)]
     vid: u16,
-    /// USB product ID in hex (0x003d = VFS491, 0x003f = VFS495)
-    #[arg(long, default_value = "003d", value_parser = parse_hex_u16)]
-    pid: u16,
+    /// Manual device profile override (auto-detected from USB bus by default)
+    #[arg(long, value_name = "DEVICE", value_enum)]
+    device: Option<DeviceModel>,
+    /// USB product ID in hex (optional; must match --device/auto-detected profile)
+    #[arg(long, value_parser = parse_hex_u16)]
+    pid: Option<u16>,
     /// Select device by USB bus number (hex)
     #[arg(long, value_parser = parse_hex_u8)]
     bus: Option<u8>,
@@ -165,6 +179,78 @@ struct DaemonArgs {
     /// Print detailed per-step payloads and handshake bytes
     #[arg(long)]
     verbose: bool,
+}
+
+fn profile_from_detected(detected: &[usb::SupportedDevice]) -> Result<DeviceProfile> {
+    let Some(first) = detected.first() else {
+        bail!(
+            "no supported Validity fingerprint sensor found \
+             ({:04x}:{:04x} VFS491 or {:04x}:{:04x} VFS495); \
+             check `lsusb` / `usbip port` and udev permissions",
+            usb::VENDOR_ID,
+            usb::PRODUCT_ID_VFS491,
+            usb::VENDOR_ID,
+            usb::PRODUCT_ID_VFS495
+        );
+    };
+    let product_id = first.product_id;
+    if detected
+        .iter()
+        .any(|device| device.product_id != product_id)
+    {
+        let list = detected
+            .iter()
+            .map(|device| {
+                format!(
+                    "{:04x}:{:04x} at bus {:03} address {:03}",
+                    device.vendor_id, device.product_id, device.bus, device.address
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!(
+            "multiple supported Validity sensors found ({list}); \
+             select one with --device vfs491|vfs495 (or --bus/--address)"
+        );
+    }
+    DeviceProfile::for_pid(product_id).ok_or_else(|| {
+        anyhow::anyhow!("detected unsupported Validity product ID 0x{product_id:04x}")
+    })
+}
+
+fn resolve_device_profile(
+    device: Option<DeviceModel>,
+    pid: Option<u16>,
+    vendor_id: u16,
+    bus: Option<u8>,
+    address: Option<u8>,
+) -> Result<DeviceProfile> {
+    match (device, pid) {
+        (Some(model), None) => Ok(DeviceProfile::for_model(model)),
+        (Some(model), Some(pid)) => {
+            let profile = DeviceProfile::for_model(model);
+            if profile.product_id != pid {
+                bail!(
+                    "--device {} selects PID 0x{:04x}, which conflicts with --pid 0x{pid:04x}",
+                    profile.display_name.to_lowercase(),
+                    profile.product_id
+                );
+            }
+            Ok(profile)
+        }
+        (None, Some(pid)) => DeviceProfile::for_pid(pid).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported product ID 0x{pid:04x}; supported: 0x{:04x} (vfs491), 0x{:04x} (vfs495)",
+                DeviceProfile::VFS491.product_id,
+                DeviceProfile::VFS495.product_id
+            )
+        }),
+        (None, None) => {
+            let detected = usb::detect_supported_devices(vendor_id, bus, address)
+                .context("failed to scan USB bus for supported Validity sensors")?;
+            profile_from_detected(&detected)
+        }
+    }
 }
 
 fn parse_hex_u16(value: &str) -> std::result::Result<u16, String> {
@@ -207,6 +293,7 @@ fn run() -> Result<()> {
 }
 
 fn run_daemon(args: DaemonArgs) -> Result<()> {
+    let profile = resolve_device_profile(args.device, args.pid, args.vid, args.bus, args.address)?;
     daemon::run(&daemon::DaemonOptions {
         assets_dir: args.assets_dir,
         print_config: args.print_config,
@@ -215,20 +302,23 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         verbose: args.verbose,
         encrypt_fp: args.encrypt_fp,
         vendor_id: args.vid,
-        product_id: args.pid,
+        profile,
         bus: args.bus,
         address: args.address,
     })
 }
 
-fn resolve_init_assets(args: &InitArgs) -> Result<(PathBuf, PathBuf)> {
+fn resolve_init_assets(args: &InitArgs, profile: DeviceProfile) -> Result<(PathBuf, PathBuf)> {
     let from_dir = |name: &str| args.assets_dir.as_ref().map(|dir| dir.join(name));
     let patch1 = args
         .patch1
         .clone()
         .or_else(|| args.patch.clone())
-        .or_else(|| from_dir("patch1.bin"));
-    let patch2 = args.patch2.clone().or_else(|| from_dir("patch2.bin"));
+        .or_else(|| from_dir(profile.patch1_asset));
+    let patch2 = args
+        .patch2
+        .clone()
+        .or_else(|| from_dir(profile.patch2_asset));
     match (patch1, patch2) {
         (Some(patch1), Some(patch2)) => Ok((patch1, patch2)),
         _ => bail!(
@@ -239,14 +329,16 @@ fn resolve_init_assets(args: &InitArgs) -> Result<(PathBuf, PathBuf)> {
 }
 
 fn run_init(args: &InitArgs) -> Result<()> {
-    let (patch1_path, patch2_path) = resolve_init_assets(args)?;
+    let profile = resolve_device_profile(args.device, args.pid, args.vid, args.bus, args.address)?;
+    let (patch1_path, patch2_path) = resolve_init_assets(args, profile)?;
     let patch1 = std::fs::read(&patch1_path)
         .with_context(|| format!("failed to read patch1 image {}", patch1_path.display()))?;
     let patch2 = std::fs::read(&patch2_path)
         .with_context(|| format!("failed to read patch2 image {}", patch2_path.display()))?;
     if args.verbose {
         println!(
-            "assets: patch1={} ({} B), patch2={} ({} B)",
+            "device: {}; assets: patch1={} ({} B), patch2={} ({} B)",
+            profile.describe(),
             patch1_path.display(),
             patch1.len(),
             patch2_path.display(),
@@ -255,7 +347,7 @@ fn run_init(args: &InitArgs) -> Result<()> {
     }
     init::initialize(&init::InitOptions {
         vendor_id: args.vid,
-        product_id: args.pid,
+        profile,
         bus: args.bus,
         address: args.address,
         patch1,
@@ -265,14 +357,16 @@ fn run_init(args: &InitArgs) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_capture_pgm(args: &CapturePgmArgs) -> Result<()> {
+    let profile = resolve_device_profile(args.device, args.pid, args.vid, args.bus, args.address)?;
     let assets_dir = args.assets_dir.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
             "provide --assets-dir <dir> containing patch1.bin, patch2.bin and capture/flcn_print*.bin"
         )
     })?;
-    let patch1_path = assets_dir.join("patch1.bin");
-    let patch2_path = assets_dir.join("patch2.bin");
+    let patch1_path = assets_dir.join(profile.patch1_asset);
+    let patch2_path = assets_dir.join(profile.patch2_asset);
     let patch1 = std::fs::read(&patch1_path)
         .with_context(|| format!("failed to read patch1 image {}", patch1_path.display()))?;
     let patch2 = std::fs::read(&patch2_path)
@@ -302,7 +396,8 @@ fn run_capture_pgm(args: &CapturePgmArgs) -> Result<()> {
     }
     if args.verbose {
         println!(
-            "assets: patch1={} ({} B), patch2={} ({} B)",
+            "device: {}; assets: patch1={} ({} B), patch2={} ({} B)",
+            profile.describe(),
             patch1_path.display(),
             patch1.len(),
             patch2_path.display(),
@@ -319,7 +414,9 @@ fn run_capture_pgm(args: &CapturePgmArgs) -> Result<()> {
             );
         }
     }
-    let run_patch_path = assets_dir.join("capture").join("runpatch_e12.bin");
+    let run_patch_path = assets_dir
+        .join(profile.capture_dir)
+        .join(profile.run_patch_asset);
     let run_patch = if run_patch_path.is_file() {
         let data = std::fs::read(&run_patch_path)
             .with_context(|| format!("failed to read {}", run_patch_path.display()))?;
@@ -334,7 +431,7 @@ fn run_capture_pgm(args: &CapturePgmArgs) -> Result<()> {
     } else {
         None
     };
-    let raw_prelude = capture::load_raw_prelude(&assets_dir.join("capture"))
+    let raw_prelude = capture::load_raw_prelude(&assets_dir.join(profile.capture_dir))
         .context("failed to load raw capture prelude assets")?;
     if args.verbose {
         println!(
@@ -345,7 +442,7 @@ fn run_capture_pgm(args: &CapturePgmArgs) -> Result<()> {
     }
     let mut session = init::initialize(&init::InitOptions {
         vendor_id: args.vid,
-        product_id: args.pid,
+        profile,
         bus: args.bus,
         address: args.address,
         patch1,
@@ -517,11 +614,16 @@ fn print_version_report(version: &VersionInfo) {
     );
 }
 
-fn print_probe_summary(summary: &usb::DeviceSummary, version: &VersionInfo) {
+fn print_probe_summary(
+    summary: &usb::DeviceSummary,
+    version: &VersionInfo,
+    profile: DeviceProfile,
+) {
     let firmware_word = version.firmware_word();
     let security_mode = version.security_mode();
-    let efi_resource = protocol::efi_resource_for(firmware_word, summary.product_id);
+    let efi_resource = profile.efi_resource_for(firmware_word);
     println!();
+    println!("Device profile: {}", profile.describe());
     println!("Probe summary (TODO: verify on hardware)");
     println!(
         "  first-time fw check  : {} (target==1, major==4, minor in {{0x28,0x3c}})",
@@ -560,7 +662,8 @@ fn print_probe_summary(summary: &usb::DeviceSummary, version: &VersionInfo) {
 }
 
 fn run_probe(args: &ProbeArgs) -> Result<()> {
-    let device = UsbDevice::open(args.vid, args.pid, args.bus, args.address)
+    let profile = resolve_device_profile(args.device, args.pid, args.vid, args.bus, args.address)?;
+    let device = UsbDevice::open(args.vid, profile.product_id, args.bus, args.address)
         .context("failed to open sensor")?;
     let summary = device.summary();
 
@@ -622,7 +725,47 @@ fn run_probe(args: &ProbeArgs) -> Result<()> {
     let version =
         VersionInfo::from_payload(reply.payload).context("failed to decode GetVersion payload")?;
     print_version_report(&version);
-    print_probe_summary(summary, &version);
+    print_probe_summary(summary, &version, profile);
 
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detected(vendor_id: u16, product_id: u16) -> usb::SupportedDevice {
+        usb::SupportedDevice {
+            vendor_id,
+            product_id,
+            bus: 1,
+            address: 2,
+        }
+    }
+
+    #[test]
+    fn detects_vfs491_and_vfs495_profiles() -> Result<()> {
+        let vfs491 = profile_from_detected(&[detected(0x138a, 0x003d)])?;
+        assert_eq!(vfs491.model, DeviceModel::Vfs491);
+        let vfs495 = profile_from_detected(&[detected(0x138a, 0x003f)])?;
+        assert_eq!(vfs495.model, DeviceModel::Vfs495);
+        Ok(())
+    }
+
+    #[test]
+    fn detection_reports_no_supported_sensor() {
+        let err = profile_from_detected(&[]).err();
+        assert!(err.is_some_and(|err| err.to_string().contains("no supported Validity")));
+    }
+
+    #[test]
+    fn detection_rejects_two_different_supported_sensors() {
+        let err = profile_from_detected(&[
+            detected(0x138a, 0x003d),
+            detected(0x138a, 0x003f),
+        ])
+        .err();
+        assert!(err.is_some_and(|err| err.to_string().contains("--device vfs491|vfs495")));
+    }
 }

@@ -1,2 +1,4 @@
 # Validity Sensors VFS491 fingerprint reader (138a:003d)
 SUBSYSTEM=="usb", ATTR{idVendor}=="138a", ATTR{idProduct}=="003d", MODE="0660", TAG+="uaccess"
+# Validity Sensors VFS495 fingerprint reader (138a:003f)
+SUBSYSTEM=="usb", ATTR{idVendor}=="138a", ATTR{idProduct}=="003f", MODE="0660", TAG+="uaccess"

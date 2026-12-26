@@ -36,6 +36,57 @@ pub const TIMEOUT_FP_IN: Duration = Duration::from_millis(100);
 /// Maximum chunk size used by `usbSensorFpDataDpc` for EP `0x82` reads.
 pub const FP_READ_CHUNK: usize = 0x4000;
 
+/// A supported Validity sensor found during bus enumeration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupportedDevice {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub bus: u8,
+    pub address: u8,
+}
+
+/// Scan the USB bus for supported Validity sensors (`138a:003d` / `138a:003f`).
+///
+/// Optional `bus` / `address` selectors narrow the scan to the requested
+/// device location. The caller decides how to handle zero, one or multiple
+/// distinct product IDs.
+pub fn detect_supported_devices(
+    vendor_id: u16,
+    bus: Option<u8>,
+    address: Option<u8>,
+) -> Result<Vec<SupportedDevice>> {
+    let context = rusb::Context::new().context("failed to initialize libusb")?;
+    let devices = context
+        .devices()
+        .context("failed to enumerate USB devices")?;
+    let mut found = Vec::new();
+    for device in devices.iter() {
+        let Ok(descriptor) = device.device_descriptor() else {
+            continue;
+        };
+        if descriptor.vendor_id() != vendor_id {
+            continue;
+        }
+        let product_id = descriptor.product_id();
+        if product_id != PRODUCT_ID_VFS491 && product_id != PRODUCT_ID_VFS495 {
+            continue;
+        }
+        if bus.is_some_and(|wanted| device.bus_number() != wanted) {
+            continue;
+        }
+        if address.is_some_and(|wanted| device.address() != wanted) {
+            continue;
+        }
+        found.push(SupportedDevice {
+            vendor_id,
+            product_id,
+            bus: device.bus_number(),
+            address: device.address(),
+        });
+    }
+    Ok(found)
+}
+
 /// Raw 18-byte USB device descriptor returned by `GET_DESCRIPTOR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawDeviceDescriptor(pub [u8; 18]);

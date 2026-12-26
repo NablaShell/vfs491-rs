@@ -16,9 +16,31 @@ PATCH1_BODY_LEN = 688
 PATCH2_BODY_OFFSET = 0x16EC44
 PATCH2_BODY_LEN = 1520
 
-PATCH1_SYMBOL = "flcn_patch302860"
-PATCH2_SYMBOL = "flcn_patch3002a0"
 PUBKEY_SYMBOL = "gSSPubKeyList"
+
+# Both PIDs in the 4.5-118 validity-sensor binary share the same firmware
+# patch blobs and protocol; the verified per-PID differences are the PID
+# itself, the EFI firmware resource ID for firmware word 0x3c04
+# (scsGetEFIResourceIdAndSize: 0x68 for 0x3d, 0x6e for 0x3f) and the
+# scsFalconDeviceInit first-time GetVersion 0x212 quirk for PID 0x3f.
+DEVICE_PROFILES = {
+    "vfs491": {
+        "display_name": "VFS491",
+        "product_id": 0x003D,
+        "efi_resource_3c04": 0x68,
+        "first_time_0x212_advances_init": False,
+        "patch1_symbol": "flcn_patch302860",
+        "patch2_symbol": "flcn_patch3002a0",
+    },
+    "vfs495": {
+        "display_name": "VFS495",
+        "product_id": 0x003F,
+        "efi_resource_3c04": 0x6E,
+        "first_time_0x212_advances_init": True,
+        "patch1_symbol": "flcn_patch302860",
+        "patch2_symbol": "flcn_patch3002a0",
+    },
+}
 
 
 class ElfImage:
@@ -259,11 +281,11 @@ def load_validity_sensor(source: Path) -> bytes:
     )
 
 
-def extract_patches(elf: ElfImage) -> tuple[bytes, bytes]:
+def extract_patches(elf: ElfImage, profile: dict) -> tuple[bytes, bytes]:
     patches: dict[str, bytes] = {}
     for name, symbol, expected_len in (
-        ("patch1", PATCH1_SYMBOL, 693),
-        ("patch2", PATCH2_SYMBOL, 1525),
+        ("patch1", profile["patch1_symbol"], 693),
+        ("patch2", profile["patch2_symbol"], 1525),
     ):
         sym_data = elf.symbol_bytes(symbol)
         if sym_data is not None:
@@ -303,7 +325,7 @@ def write_asset(path: Path, data: bytes) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Extract external VFS491 patch/config assets from vendor package"
+        description="Extract external VFS491/VFS495 patch/config assets from vendor package"
     )
     parser.add_argument(
         "source",
@@ -316,6 +338,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=Path.home() / ".local/share/vfs491-rs/assets",
         help="external output directory (default: ~/.local/share/vfs491-rs/assets)",
+    )
+    parser.add_argument(
+        "--device",
+        choices=sorted(DEVICE_PROFILES),
+        default="vfs491",
+        help="device profile to extract for (default: vfs491)",
     )
     parser.add_argument(
         "--capture-configs",
@@ -335,14 +363,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        profile = DEVICE_PROFILES[args.device]
         source_bytes = load_validity_sensor(args.source)
         elf = ElfImage(source_bytes)
         if args.verbose:
             print(
+                f"[*] device={args.device} PID=0x{profile['product_id']:04x} "
+                f"EFI-resource(0x3c04)=0x{profile['efi_resource_3c04']:02x} "
+                f"first-time-0x212-quirk={profile['first_time_0x212_advances_init']}"
+            )
+            print(
                 f"[*] ELF class={'64' if elf.is64 else '32'}, "
                 f"symbols={len(elf.symbols)}"
             )
-        patch1, patch2 = extract_patches(elf)
+        patch1, patch2 = extract_patches(elf, profile)
         args.out_dir.mkdir(parents=True, exist_ok=True)
         write_asset(args.out_dir / "patch1.bin", patch1)
         write_asset(args.out_dir / "patch2.bin", patch2)

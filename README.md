@@ -1,8 +1,8 @@
 # vfs491-rs
 
-User-space Linux driver for the Validity Sensors VFS491 fingerprint reader
-(`138a:003d`), written in pure Rust and bridged to `fprintd` through
-libfprint 2's built-in `virtual_image` driver.
+User-space Linux driver for the Validity Sensors VFS491 (`138a:003d`) and
+VFS495 (`138a:003f`) fingerprint readers, written in pure Rust and bridged to
+`fprintd` through libfprint 2's built-in `virtual_image` driver.
 
 [English](#english) | [Русский](#русский)
 
@@ -11,22 +11,31 @@ libfprint 2's built-in `virtual_image` driver.
 ### Overview
 
 `vfs491-rs` is an independent, reverse-engineered userspace implementation of
-the VFS491 fingerprint sensor protocol. It replaces the proprietary Validity
+the Validity VFS491/VFS495 fingerprint sensor protocol. It replaces the proprietary Validity
 userspace stack (which links the obsolete OpenSSL 0.9.8) with a small Rust
 daemon and connects the sensor to the standard Linux fingerprint stack
 (`fprintd` + `libfprint`).
 
 ### Supported hardware
 
-- **Sensor:** Validity Sensors VFS491 (`USB 138a:003d`)
+- **Sensors:** Validity Sensors VFS491 (`USB 138a:003d`) and VFS495
+  (`USB 138a:003f`, experimental)
 - **Tested on:** HP EliteBook 2570p (Arch Linux)
 - **Expected compatible laptops:** HP EliteBook 8470p / 8570p (same VFS491
-  sensor family and USB protocol)
-- The VFS495 (`138a:003f`) is recognized by the protocol/CLI in places, but
-  this release targets the VFS491.
+  sensor family and USB protocol); VFS495 uses the shared Falcon protocol,
+  patch blobs, TLS suites/keys and frame layout verified in the vendor binary
+- **Auto-detection:** with no `--device` flag the driver scans the USB bus for
+  vendor `138a`; PID `003d` selects VFS491 and PID `003f` selects VFS495. If no
+  supported sensor is present it exits with a clear error. `--device
+  vfs491|vfs495` remains available as a manual override (debugging or multiple
+  attached sensors).
 
 ### Architecture
 
+- **Device profiles and auto-detection:** `src/device.rs` holds `DeviceProfile`
+  for VFS491 (default) and VFS495 (PID, EFI resource mapping, frame geometry,
+  layout/permutation tables and quirks). Commands auto-detect the profile from
+  the USB bus unless `--device` is supplied.
 - **Pure Rust USB/protocol stack:** USB bulk endpoints, firmware patch
   download, the Validity custom SSLv3/TLS 1.0-like handshake (RSA, AES-CBC,
   vendor MAC, MD5/SHA-1 PRF), SPI EAT parsing/decryption, finger-state polling
@@ -66,9 +75,9 @@ daemon and connects the sensor to the standard Linux fingerprint stack
 - Stable Rust toolchain and Cargo
 - Python 3 (standard library only) for `scripts/extract_assets.py`
 - `rpm2cpio` and `cpio` only when extracting from an RPM package
-- An official HP SoftPaq / Validity Sensor package for VFS491 (for example
-  `sp84530.tar`, `Validity-Sensor-Setup*.rpm`, an extracted directory, or the
-  `validity-sensor` binary)
+- An official HP SoftPaq / Validity Sensor package for VFS491 or VFS495 (for
+  example `sp84530.tar`, `Validity-Sensor-Setup*.rpm`, an extracted directory,
+  or the `validity-sensor` binary)
 
 ### Build
 
@@ -119,9 +128,17 @@ numeric conversions instead of `unwrap()`/`expect()` or unchecked indexing.
 
 ### CLI commands
 
-All commands accept `--vid` / `--pid` (hex USB IDs, default `138a` / `003d`)
-and optional `--bus` / `--address` (hex USB bus and address selectors).
-`init`, `capture-pgm` and `daemon` also accept `--verbose`.
+By default every command scans the USB bus for a supported Validity sensor
+(vendor `138a`): PID `003d` automatically selects VFS491, PID `003f` selects
+VFS495, and neither present produces a clear "no supported Validity
+fingerprint sensor found" error. `--device vfs491|vfs495` is an optional
+manual override for debugging or when multiple supported sensors are attached;
+`--vid` / `--pid` remain available (defaults `138a` / auto-detected; an explicit
+`--pid` must match the selected/detected profile) along with optional `--bus` /
+`--address` selectors. `init`, `capture-pgm` and `daemon` also accept
+`--verbose`. The VFS495 profile (`138a:003f`) is experimental; both sensors
+share the same patch blobs, TLS suites/keys and frame layout in the vendor
+4.5-118 binary, with EFI resource `0x6e` (vs `0x68`) for firmware `04.60`.
 
 - `vfs491-rs probe` — print USB descriptors, interfaces/endpoints, the raw
   `GET_DESCRIPTOR(Device)` fields and plaintext `GetVersion`/`VersionInfo`
@@ -195,9 +212,10 @@ sudo systemctl enable --now vfs491-rs.service
 sudo systemctl restart fprintd.service
 ```
 
-The udev rule grants local session access (`uaccess`, mode `0660`) to the
-sensor for direct `probe` / `capture-pgm` use without root; the daemon itself
-still runs as root.
+The udev rule contains entries for both supported PIDs (`138a:003d` VFS491
+and `138a:003f` VFS495) and grants local session access (`uaccess`, mode
+`0660`) to either sensor for direct `probe` / `capture-pgm` use without root;
+the daemon itself still runs as root.
 
 `fprintd.service` is static / D-Bus activated, so do not enable it directly.
 Verify the services and the restrictive permissions:
@@ -277,8 +295,9 @@ out.
 
 ### Troubleshooting
 
-- Probe the sensor directly:
-  `sudo /usr/local/bin/vfs491-rs probe --vid 138a --pid 003d`
+- Probe the sensor directly (auto-detects VFS491/VFS495):
+  `sudo /usr/local/bin/vfs491-rs probe`
+  To force a profile explicitly: `sudo /usr/local/bin/vfs491-rs probe --device vfs495`
 - Test cold initialization:
   `sudo /usr/local/bin/vfs491-rs init --assets-dir /var/lib/vfs491-rs/assets --verbose`
 - Capture a test image to a PGM file (it will prompt you before waiting for a
@@ -323,22 +342,32 @@ This is an independent open-source hardware interoperability project and is not 
 
 ### Обзор
 
-`vfs491-rs` — независимый пользовательский драйвер для сканера отпечатков
-пальцев Validity Sensors VFS491 (`138a:003d`), написанный на чистом Rust и
-подключаемый к `fprintd` через встроенный драйвер `virtual_image` из
-libfprint 2.
+`vfs491-rs` — независимый пользовательский драйвер для сканеров отпечатков
+пальцев Validity Sensors VFS491 (`138a:003d`) и VFS495 (`138a:003f`),
+написанный на чистом Rust и подключаемый к `fprintd` через встроенный драйвер
+`virtual_image` из libfprint 2.
 
 ### Поддерживаемое оборудование
 
-- **Сенсор:** Validity Sensors VFS491 (`USB 138a:003d`)
+- **Сенсоры:** Validity Sensors VFS491 (`USB 138a:003d`) и VFS495
+  (`USB 138a:003f`, экспериментально)
 - **Проверено на:** HP EliteBook 2570p (Arch Linux)
 - **Ожидаемо совместимые ноутбуки:** HP EliteBook 8470p / 8570p (то же
-  семейство сенсоров VFS491 и USB-протокол)
-- VFS495 (`138a:003f`) местами распознаётся протокольным кодом и CLI, но
-  данный выпуск ориентирован на VFS491.
+  семейство сенсоров VFS491 и USB-протокол); VFS495 использует общий
+  Falcon-протокол, патчи, TLS-наборы/ключи и геометрию кадров из бинарника
+  производителя
+- **Автоопределение:** без флага `--device` драйвер сканирует USB-шину на
+  наличие вендора `138a`: PID `003d` выбирает VFS491, PID `003f` — VFS495.
+  Если поддерживаемый сенсор не найден, команда завершается с понятной
+  ошибкой. `--device vfs491|vfs495` остаётся ручным переопределением
+  (отладка или несколько подключённых сенсоров).
 
 ### Архитектура
 
+- **Профили устройств и автоопределение:** `src/device.rs` содержит
+  `DeviceProfile` для VFS491 (по умолчанию) и VFS495 (PID, EFI-ресурс,
+  геометрия кадров, таблицы раскладки/перестановок и особенности). Команды
+  автоматически определяют профиль по USB-шине, если не задан `--device`.
 - **Чистый Rust для USB и протокола:** работа с bulk-эндпойнтами USB,
   загрузка патчей прошивки, собственный handshake в стиле SSLv3/TLS 1.0
   (RSA, AES-CBC, MAC производителя, MD5/SHA-1 PRF), разбор и расшифровка SPI
@@ -381,9 +410,9 @@ libfprint 2.
 - Стабильный тулчейн Rust и Cargo
 - Python 3 (только стандартная библиотека) для `scripts/extract_assets.py`
 - `rpm2cpio` и `cpio` — только при извлечении из RPM-пакета
-- Официальный пакет HP SoftPaq / Validity Sensor для VFS491 (например,
-  `sp84530.tar`, `Validity-Sensor-Setup*.rpm`, распакованный каталог или
-  бинарник `validity-sensor`)
+- Официальный пакет HP SoftPaq / Validity Sensor для VFS491 или VFS495
+  (например, `sp84530.tar`, `Validity-Sensor-Setup*.rpm`, распакованный
+  каталог или бинарник `validity-sensor`)
 
 ### Сборка
 
@@ -435,10 +464,18 @@ Release-профиль в `Cargo.toml` настроен на компактны�
 
 ### Команды CLI
 
-Все команды принимают `--vid` / `--pid` (шестнадцатеричные USB ID, по
-умолчанию `138a` / `003d`) и необязательные `--bus` / `--address`
-(шестнадцатеричные селекторы шины и адреса USB). Команды `init`,
-`capture-pgm` и `daemon` также принимают `--verbose`.
+По умолчанию каждая команда сканирует USB-шину на поддерживаемый сенсор
+Validity (вендор `138a`): PID `003d` автоматически выбирает VFS491, PID
+`003f` — VFS495; при отсутствии обоих выдаётся понятная ошибка «no supported
+Validity fingerprint sensor found». `--device vfs491|vfs495` — необязательное
+ручное переопределение (отладка или несколько поддерживаемых датчиков);
+`--vid` / `--pid` также доступны (по умолчанию `138a` / автоопределение;
+явный `--pid` должен соответствовать выбранному/определённому профилю), как и
+селекторы `--bus` / `--address`. Команды `init`, `capture-pgm` и `daemon`
+также принимают `--verbose`. Профиль VFS495 (`138a:003f`) экспериментальный:
+в бинарнике 4.5-118 оба датчика используют одинаковые patch-блобы,
+TLS-наборы/ключи и геометрию кадров, а EFI-ресурс для прошивки `04.60`
+отличается (`0x6e` вместо `0x68`).
 
 - `vfs491-rs probe` — выводит USB-дескрипторы, интерфейсы/эндпойнты, поля
   сырого `GET_DESCRIPTOR(Device)` и диагностику plaintext
@@ -513,9 +550,10 @@ sudo systemctl enable --now vfs491-rs.service
 sudo systemctl restart fprintd.service
 ```
 
-Правило udev предоставляет локальной сессии доступ (`uaccess`, режим `0660`)
-к сенсору для прямого запуска `probe` / `capture-pgm` без root; сам демон
-по-прежнему работает от root.
+Правило udev содержит записи для обоих поддерживаемых PID (`138a:003d`
+VFS491 и `138a:003f` VFS495) и предоставляет локальной сессии доступ
+(`uaccess`, режим `0660`) к любому из них для прямого запуска `probe` /
+`capture-pgm` без root; сам демон по-прежнему работает от root.
 
 `fprintd.service` статический и активируется через D-Bus, поэтому напрямую
 включать его не нужно. Проверьте состояние служб и права:
@@ -596,8 +634,9 @@ root-сессию и проверяйте настройку командами 
 
 ### Диагностика
 
-- Проверка сенсора напрямую:
-  `sudo /usr/local/bin/vfs491-rs probe --vid 138a --pid 003d`
+- Проверка сенсора напрямую (автоопределение VFS491/VFS495):
+  `sudo /usr/local/bin/vfs491-rs probe`
+  Явно выбрать профиль: `sudo /usr/local/bin/vfs491-rs probe --device vfs495`
 - Проверка холодной инициализации:
   `sudo /usr/local/bin/vfs491-rs init --assets-dir /var/lib/vfs491-rs/assets --verbose`
 - Захват тестового изображения в PGM (перед ожиданием свайпа команда
